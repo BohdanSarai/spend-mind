@@ -131,7 +131,9 @@ def metrics(contributions: CTE) -> tuple[ColumnElement, ColumnElement, ColumnEle
     )
 
 
-def analytics_statement(user_id: int, query: ExpenseAnalyticsQuery) -> Select:
+def analytics_statement(
+    user_id: int, query: ExpenseAnalyticsQuery, *, max_groups: int | None = None
+) -> Select:
     expenses = confirmed_expenses(user_id, query)
     grouping = query.group_by
     item_scope = (
@@ -172,9 +174,10 @@ def analytics_statement(user_id: int, query: ExpenseAnalyticsQuery) -> Select:
         *metrics(grouped),
     ).group_by(grouped.c.key)
     report = union_all(summary, groups).subquery()
-    return select(report).order_by(
+    statement = select(report).order_by(
         report.c.scope, report.c.key.collate("C").nulls_last()
     )
+    return statement.limit(max_groups + 2) if max_groups is not None else statement
 
 
 async def owned_category_exists(

@@ -6,6 +6,25 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from spend_mind.models import Category
 
 
+async def search_owned_categories(
+    session: AsyncSession, user_id: int, search: str | None, limit: int
+) -> Sequence[Category]:
+    statement = select(Category).where(Category.user_id == user_id)
+    if search is not None:
+        statement = statement.where(Category.name.icontains(search, autoescape=True))
+    return (await session.scalars(statement.order_by(Category.id).limit(limit))).all()
+
+
+async def get_owned_category_name(
+    session: AsyncSession, user_id: int, category_id: int
+) -> str | None:
+    return await session.scalar(
+        select(Category.name).where(
+            Category.id == category_id, Category.user_id == user_id
+        )
+    )
+
+
 async def list_categories(session: AsyncSession, user_id: int) -> Sequence[Category]:
     return (
         await session.scalars(

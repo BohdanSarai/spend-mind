@@ -14,8 +14,16 @@ class AnalyticsCategoryNotFound(Exception):
     pass
 
 
+class AnalyticsGroupLimitExceeded(Exception):
+    pass
+
+
 async def analyze_expenses(
-    session: AsyncSession, *, user_id: int, query: ExpenseAnalyticsQuery
+    session: AsyncSession,
+    *,
+    user_id: int,
+    query: ExpenseAnalyticsQuery,
+    max_groups: int | None = None,
 ) -> ExpenseAnalyticsResponse:
     """Analyze confirmed expenses for an owner resolved by the caller."""
     if query.category_id is not None and not await repository.owned_category_exists(
@@ -23,8 +31,12 @@ async def analyze_expenses(
     ):
         raise AnalyticsCategoryNotFound
 
-    result = await session.execute(repository.analytics_statement(user_id, query))
+    result = await session.execute(
+        repository.analytics_statement(user_id, query, max_groups=max_groups)
+    )
     summary, *groups = result.mappings().all()
+    if max_groups is not None and len(groups) > max_groups:
+        raise AnalyticsGroupLimitExceeded
     return ExpenseAnalyticsResponse(
         summary=ExpenseMetrics.model_validate(summary),
         groups=[ExpenseAnalyticsGroup.model_validate(row) for row in groups],

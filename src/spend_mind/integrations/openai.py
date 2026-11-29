@@ -11,9 +11,11 @@ from openai import (
     AsyncOpenAI,
     AuthenticationError,
     RateLimitError,
+    pydantic_function_tool,
 )
 from openai.types.responses import Response
 from openai.types.responses.response_input_param import ResponseInputParam
+from openai.types.responses.tool_param import ToolParam
 from pydantic import BaseModel, ValidationError
 
 from spend_mind.config import Settings
@@ -36,6 +38,14 @@ class OpenAIRequestFailed(Exception):
         self.kind = kind
         self.http_status = http_status
         super().__init__(kind.value)
+
+
+def strict_schema(model: type[BaseModel]) -> dict:
+    parameters = pydantic_function_tool(model)["function"]["parameters"]
+    # Strict tool schemas require every field. Defaults belong to local validation.
+    for property_schema in parameters.get("properties", {}).values():
+        property_schema.pop("default", None)
+    return parameters
 
 
 class OpenAIResponses:
@@ -135,3 +145,34 @@ class OpenAIResponses:
 
     async def close(self) -> None:
         await self._client.close()
+
+    async def create_tool_response(
+        self,
+        inputs: ResponseInputParam,
+        *,
+        instructions: str,
+        tools: list[ToolParam],
+        output_format: dict,
+        max_output_tokens: int,
+    ) -> Response:
+        response = await self._request(
+            self._client.responses.create(
+                model=self._model,
+                input=inputs,
+                instructions=instructions,
+                tools=tools,
+                tool_choice="auto",
+                parallel_tool_calls=True,
+                text={"format": output_format},
+                include=["reasoning.encrypted_content"],
+                max_output_tokens=max_output_tokens,
+                store=False,
+            )
+        )
+        if response.status == "failed":
+            raise OpenAIRequestFailed(OpenAIErrorKind.FAILED)
+        if response.status == "incomplete":
+            raise OpenAIRequestFailed(OpenAIErrorKind.INCOMPLETE)
+        if response.status != "completed":
+            raise OpenAIRequestFailed(OpenAIErrorKind.INVALID_OUTPUT)
+        return response

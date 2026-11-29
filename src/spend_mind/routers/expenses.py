@@ -35,12 +35,21 @@ from spend_mind.schemas.expense_analytics import (
     ExpenseAnalyticsQuery,
     ExpenseAnalyticsResponse,
 )
+from spend_mind.schemas.expense_analytics_chat import (
+    ExpenseAnalyticsAnswer,
+    ExpenseAnalyticsQuestion,
+)
 from spend_mind.schemas.expense_extraction import (
     ExpenseClarification,
     ExpenseRecognitionRequest,
     ExpenseRecognized,
 )
-from spend_mind.services import expense, expense_analytics, expense_recognition
+from spend_mind.services import (
+    expense,
+    expense_analytics,
+    expense_analytics_chat,
+    expense_recognition,
+)
 
 router = APIRouter(prefix="/internal/expenses")
 ExpenseId = Annotated[int, Path(gt=0, le=2**31 - 1)]
@@ -146,6 +155,8 @@ async def analyze_expenses(
 
 
 class ExpenseRecognitionRoute(APIRoute):
+    validation_error_code = "invalid_expense_recognition_request"
+
     def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
         handler = super().get_route_handler()
 
@@ -155,14 +166,19 @@ class ExpenseRecognitionRoute(APIRoute):
             except RequestValidationError:
                 pass
             # FastAPI's default validation response includes the rejected input.
-            raise HTTPException(
-                status_code=422, detail="invalid_expense_recognition_request"
-            )
+            raise HTTPException(status_code=422, detail=self.validation_error_code)
 
         return handle
 
 
 recognition_router = APIRouter(route_class=ExpenseRecognitionRoute)
+
+
+class ExpenseAnalyticsQuestionRoute(ExpenseRecognitionRoute):
+    validation_error_code = "invalid_expense_analytics_question"
+
+
+analytics_chat_router = APIRouter(route_class=ExpenseAnalyticsQuestionRoute)
 
 
 def recognition_error_status(exc: OpenAIRequestFailed) -> int:
@@ -176,6 +192,27 @@ def recognition_error_status(exc: OpenAIRequestFailed) -> int:
     } or (exc.http_status is not None and exc.http_status >= 500):
         return status.HTTP_503_SERVICE_UNAVAILABLE
     return status.HTTP_502_BAD_GATEWAY
+
+
+@analytics_chat_router.post("/ask", dependencies=CRUD_ERRORS)
+async def ask_expenses(
+    payload: ExpenseAnalyticsQuestion, request: Request, actor: Actor, session: Session
+) -> ExpenseAnalyticsAnswer:
+    client = request.app.state.openai_responses
+    if client is None:
+        raise HTTPException(status_code=503, detail="openai_not_configured")
+    try:
+        return await expense_analytics_chat.ask_expense_analytics(
+            session, actor, client, payload.question
+        )
+    except expense_analytics_chat.AnalyticsChatTimeout:
+        raise HTTPException(
+            status_code=504, detail="expense_analytics_timeout"
+        ) from None
+    except OpenAIRequestFailed as exc:
+        raise HTTPException(
+            status_code=recognition_error_status(exc), detail=exc.kind.value
+        ) from exc
 
 
 @recognition_router.post(
@@ -254,6 +291,7 @@ async def recognize_image(
 
 
 router.include_router(recognition_router)
+router.include_router(analytics_chat_router)
 
 
 def require_if_match(if_match: str | None) -> str:
