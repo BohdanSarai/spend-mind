@@ -1,9 +1,37 @@
 from dataclasses import dataclass
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from spend_mind.models import Product
+
+
+async def find_product_by_name(session: AsyncSession, name: str) -> Product | None:
+    return await session.scalar(
+        select(Product).where(
+            Product.normalized_name == func.normalize_product_name(name)
+        )
+    )
+
+
+async def get_or_create_product(
+    session: AsyncSession, name: str, product_type_id: int
+) -> Product:
+    statement = (
+        insert(Product)
+        .values(name=name, product_type_id=product_type_id)
+        .on_conflict_do_nothing(constraint="uq_products_normalized_name")
+        .returning(Product)
+    )
+    product = await session.scalar(statement)
+    if product is not None:
+        return product
+    # READ COMMITTED gives this separate statement a snapshot of the winner.
+    existing = await find_product_by_name(session, name)
+    if existing is None:
+        raise RuntimeError("Conflicting product no longer exists")
+    return existing
 
 
 @dataclass(frozen=True, slots=True)

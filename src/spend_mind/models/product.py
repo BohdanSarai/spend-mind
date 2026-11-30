@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import ForeignKey, Integer, String
+from sqlalchemy import CheckConstraint, Computed, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from spend_mind.models.base import Base
@@ -13,9 +13,18 @@ if TYPE_CHECKING:
 
 class Product(Base):
     __tablename__ = "products"
+    __table_args__ = (
+        CheckConstraint("normalized_name <> ''", name="normalized_name_nonempty"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(
+        Text(collation="C"),
+        Computed("normalize_product_name(name)", persisted=True),
+        nullable=False,
+        unique=True,
+    )
     product_type_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("product_types.id"), nullable=False
     )
