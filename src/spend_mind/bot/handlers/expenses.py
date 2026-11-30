@@ -2,14 +2,22 @@ import re
 from base64 import urlsafe_b64decode
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from io import BytesIO
+from secrets import token_urlsafe
+from time import monotonic
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from pydantic import ValidationError
 
 from spend_mind.bot.backend import (
@@ -33,6 +41,9 @@ from spend_mind.schemas.text_message import TextAnalyticsResult, TextExpenseResu
 
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_TEXT_LENGTH = 4000
+CLEAR_CONFIRMATION_SECONDS = 120
+CLEAR_CALLBACK_PREFIX = "clear_expenses:"
+CLEAR_EXPIRED_REPLY = "Підтвердження більше не діє. Надішліть /clear_expenses ще раз."
 BUSY_REPLY = "Зачекайте, попередній запит ще обробляється."
 ERROR_REPLIES = {
     ExpenseRequestError.UNAVAILABLE: "Сервіс тимчасово недоступний. Спробуйте пізніше.",
@@ -50,6 +61,14 @@ ERROR_REPLIES = {
 
 class PhotoTooLarge(Exception):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class ClearConfirmation:
+    user_id: int
+    token: str
+    tag: str
+    expires_at: float
 
 
 class BoundedPhotoBuffer(BytesIO):
@@ -387,14 +406,117 @@ async def ask_expenses(
             await message.answer(part, parse_mode=None)
 
 
+async def request_expense_clear(
+    message: Message, backend: BackendClient, active_users: set[int], state: FSMContext
+) -> None:
+    sender = message.from_user
+    if sender is None:
+        return
+    async with claim_user(active_users, sender.id) as claimed:
+        if not claimed:
+            await message.answer(BUSY_REPLY)
+            return
+        await state.update_data(expense_clear=None)
+        try:
+            count, tag = await backend.preview_expense_clear(sender.id)
+        except ExpenseRequestFailed as exc:
+            await message.answer(
+                ERROR_REPLIES.get(
+                    exc.kind, ERROR_REPLIES[ExpenseRequestError.UNAVAILABLE]
+                )
+            )
+            return
+        if count == 0:
+            await message.answer("Немає витрат для видалення.")
+            return
+        confirmation = ClearConfirmation(
+            sender.id, token_urlsafe(16), tag, monotonic() + CLEAR_CONFIRMATION_SECONDS
+        )
+        await state.update_data(expense_clear=confirmation)
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="Видалити всі витрати",
+                        callback_data=f"{CLEAR_CALLBACK_PREFIX}d:{confirmation.token}",
+                    ),
+                    InlineKeyboardButton(
+                        text="Скасувати",
+                        callback_data=f"{CLEAR_CALLBACK_PREFIX}c:{confirmation.token}",
+                    ),
+                ]
+            ]
+        )
+        await message.answer(
+            f"Буде видалено витрат — {count}. Дію неможливо скасувати. Підтвердження діє 120 секунд.",
+            reply_markup=keyboard,
+        )
+
+
+async def expense_clear_callback(
+    callback: CallbackQuery,
+    backend: BackendClient,
+    active_users: set[int],
+    state: FSMContext,
+) -> None:
+    message = callback.message
+    if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE:
+        await callback.answer()
+        return
+    match = re.fullmatch(
+        r"clear_expenses:([dc]):([A-Za-z0-9_-]{22})", callback.data or ""
+    )
+    user_id = callback.from_user.id
+    async with claim_user(active_users, user_id) as claimed:
+        if not claimed:
+            await callback.answer(BUSY_REPLY)
+            return
+        confirmation = (await state.get_data()).get("expense_clear")
+        if (
+            match is None
+            or not isinstance(confirmation, ClearConfirmation)
+            or confirmation.user_id != user_id
+            or confirmation.token != match[2]
+        ):
+            await callback.answer(CLEAR_EXPIRED_REPLY, show_alert=True)
+            return
+        await state.update_data(expense_clear=None)
+        if monotonic() >= confirmation.expires_at:
+            await callback.answer(CLEAR_EXPIRED_REPLY, show_alert=True)
+            await remove_expense_buttons(message)
+            return
+        await callback.answer()
+        await remove_expense_buttons(message)
+        if match[1] == "c":
+            await message.answer("Видалення скасовано.")
+            return
+        try:
+            count = await backend.clear_expenses(user_id, confirmation.tag)
+        except ExpenseRequestFailed as exc:
+            if exc.kind == ExpenseRequestError.STALE:
+                reply = "Список витрат змінився. Надішліть /clear_expenses ще раз."
+            elif exc.kind == ExpenseRequestError.TIMEOUT:
+                reply = "Результат видалення невідомий. Надішліть /clear_expenses, щоб перевірити."
+            else:
+                reply = ERROR_REPLIES[exc.kind]
+            await message.answer(reply)
+            return
+        await state.clear()
+        await message.answer(f"Видалено витрат — {count}.")
+
+
 def create_expense_router() -> Router:
     router = Router(name="expenses")
     router.message.filter(F.chat.type == ChatType.PRIVATE, F.from_user)
     router.message.register(ask_expenses, Command("ask"))
     router.message.register(cancel_edit, Command("cancel"))
+    router.message.register(request_expense_clear, Command("clear_expenses"))
     router.message.register(recognize_photo_message, F.photo)
     router.message.register(process_text_message, F.text)
     router.callback_query.register(
         transition_callback, F.data.startswith(EXPENSE_CALLBACK_PREFIX)
+    )
+    router.callback_query.register(
+        expense_clear_callback, F.data.startswith(CLEAR_CALLBACK_PREFIX)
     )
     return router

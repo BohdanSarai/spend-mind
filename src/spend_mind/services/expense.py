@@ -200,6 +200,33 @@ def expense_etag(detail: ExpenseDetail) -> str:
     return f'"{sha256(detail.model_dump_json().encode()).hexdigest()}"'
 
 
+def expense_set_etag(owner_id: int, ids: list[int]) -> str:
+    snapshot = f"{owner_id}:" + ",".join(map(str, ids))
+    return f'"{sha256(snapshot.encode()).hexdigest()}"'
+
+
+async def preview_expense_clear(
+    session: AsyncSession, telegram_user_id: int
+) -> tuple[int, str]:
+    async with session.begin():
+        owner_id = await get_expense_owner_id(session, telegram_user_id)
+        ids = await expense.owned_expense_ids(session, owner_id)
+        return len(ids), expense_set_etag(owner_id, ids)
+
+
+async def clear_expenses(
+    session: AsyncSession, telegram_user_id: int, if_match: str
+) -> int:
+    async with session.begin():
+        owner_id = await get_expense_owner_id(session, telegram_user_id)
+        ids = await expense.owned_expense_ids(session, owner_id, lock=True)
+        if not ids or expense_set_etag(owner_id, ids) != if_match.strip():
+            raise ExpenseTransitionFailed(ExpenseTransitionError.STALE_ETAG)
+        # Match the exact locked set. Concurrent inserts after this read are preserved.
+        await expense.delete_owned_expenses(session, owner_id, ids)
+        return len(ids)
+
+
 async def get_expense_detail(
     session: AsyncSession, telegram_user_id: int, expense_id: int
 ) -> ExpenseDetail:

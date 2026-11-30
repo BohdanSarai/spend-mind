@@ -25,6 +25,7 @@ from spend_mind.models.expense import ExpenseStatus
 from spend_mind.routers.dependencies import get_telegram_actor
 from spend_mind.routers.image_upload import read_image_upload
 from spend_mind.schemas.expense import (
+    ExpenseCount,
     ExpenseCreate,
     ExpenseDetail,
     ExpenseListQuery,
@@ -410,6 +411,27 @@ async def list_expenses(
     query: Annotated[ExpenseListQuery, Query()], actor: Actor, session: Session
 ) -> ExpensePage:
     return await expense.list_expenses(session, actor, query)
+
+
+@router.get("/clear-preview", dependencies=CRUD_ERRORS)
+async def preview_expense_clear(
+    actor: Actor, session: Session, response: Response
+) -> ExpenseCount:
+    count, tag = await expense.preview_expense_clear(session, actor)
+    response.headers["ETag"] = tag
+    response.headers["Cache-Control"] = "no-store"
+    return ExpenseCount(count=count)
+
+
+@router.delete("", dependencies=CRUD_ERRORS)
+async def clear_expenses(
+    actor: Actor,
+    session: Session,
+    confirm: Literal["true"],
+    if_match: Annotated[str | None, Header()] = None,
+) -> ExpenseCount:
+    count = await expense.clear_expenses(session, actor, require_if_match(if_match))
+    return ExpenseCount(count=count)
 
 
 @router.get("/{expense_id}", dependencies=CRUD_ERRORS)

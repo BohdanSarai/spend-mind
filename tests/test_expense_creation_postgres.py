@@ -20,7 +20,7 @@ from spend_mind.config import Settings
 from spend_mind.integrations import nbu
 from spend_mind.integrations.openai import OpenAIErrorKind, OpenAIRequestFailed
 from spend_mind.main import app
-from spend_mind.models import Category, Expense, ExpenseItem, Product, ProductType
+from spend_mind.models import Category, Expense, ExpenseItem, Product, ProductType, User
 from spend_mind.repositories import expense as expense_repository
 from spend_mind.repositories import expense_item as item_repository
 from spend_mind.routers import image_upload
@@ -1667,6 +1667,121 @@ async def test_pending_only_delete_requires_owned_current_draft(
         assert record is None and remaining == 0
     else:
         assert record is not None and record.status == state and remaining == 2
+
+
+@pytest.mark.asyncio
+async def test_bulk_clear_cascades_only_the_reviewed_users_expenses(
+    api: tuple[httpx.AsyncClient, str], sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    client, token = api
+    owner, user_id, category_id = await add_user(sessions, token)
+    stranger, stranger_id, _ = await add_user(sessions, token)
+    other_expense_id = await create_pending(client, stranger)
+    own_ids = [await create_pending(client, owner) for _ in range(3)]
+    for expense_id, action in zip(own_ids[1:], ("confirm", "reject"), strict=True):
+        assert (
+            await client.post(f"{ENDPOINT}/{expense_id}/{action}", headers=owner)
+        ).status_code == 200
+    async with sessions.begin() as session:
+        product = Product(
+            name=f"Clear fixture {token_urlsafe()}",
+            product_type=ProductType(name=f"Clear fixture {token_urlsafe()}"),
+        )
+        session.add(product)
+        await session.flush()
+        product_id = product.id
+        await session.execute(
+            update(ExpenseItem)
+            .where(ExpenseItem.expense_id == own_ids[0])
+            .values(product_id=product_id, category_id=category_id)
+        )
+
+    preview = await client.get(f"{ENDPOINT}/clear-preview", headers=owner)
+    assert preview.json() == {"count": 3}
+    headers = owner | {"If-Match": preview.headers["etag"]}
+    params = {"confirm": "true"}
+    assert (await client.delete(ENDPOINT, headers=headers)).status_code == 422
+    assert (
+        await client.delete(ENDPOINT, headers=owner, params=params)
+    ).status_code == 428
+    assert (
+        await client.delete(
+            ENDPOINT,
+            headers=stranger | {"If-Match": preview.headers["etag"]},
+            params=params,
+        )
+    ).status_code == 412
+
+    new_expense_id = await create_pending(client, owner)
+    assert (
+        await client.delete(ENDPOINT, headers=headers, params=params)
+    ).status_code == 412
+    preview = await client.get(f"{ENDPOINT}/clear-preview", headers=owner)
+    assert preview.json() == {"count": 4}
+    headers = owner | {"If-Match": preview.headers["etag"]}
+    response = await client.delete(ENDPOINT, headers=headers, params=params)
+    assert response.status_code == 200 and response.json() == {"count": 4}
+    assert (
+        await client.delete(ENDPOINT, headers=headers, params=params)
+    ).status_code == 412
+    assert (await client.get(f"{ENDPOINT}/clear-preview", headers=owner)).json() == {
+        "count": 0
+    }
+
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(func.count(ExpenseItem.id)).where(
+                    ExpenseItem.expense_id.in_([*own_ids, new_expense_id])
+                )
+            )
+            == 0
+        )
+        assert (
+            await session.scalar(
+                select(func.count(ExpenseItem.id)).where(
+                    ExpenseItem.expense_id == other_expense_id
+                )
+            )
+            == 2
+        )
+        assert (await session.get(Expense, other_expense_id)).user_id == stranger_id
+        assert await session.get(User, user_id) is not None
+        assert await session.get(Category, category_id) is not None
+        assert await session.get(Product, product_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_bulk_clear_does_not_delete_insert_after_snapshot(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, token = api
+    owner, _, _ = await add_user(sessions, token)
+    existing = await create_pending(client, owner)
+    preview = await client.get(f"{ENDPOINT}/clear-preview", headers=owner)
+    original_delete = expense_repository.delete_owned_expenses
+    late_id = None
+
+    async def insert_then_delete(
+        session: AsyncSession, user_id: int, expense_ids: list[int]
+    ) -> None:
+        nonlocal late_id
+        assert expense_ids == [existing]
+        late_id = await asyncio.wait_for(create_pending(client, owner), timeout=5)
+        await original_delete(session, user_id, expense_ids)
+
+    monkeypatch.setattr(expense_repository, "delete_owned_expenses", insert_then_delete)
+    cleared = await client.delete(
+        ENDPOINT,
+        headers=owner | {"If-Match": preview.headers["etag"]},
+        params={"confirm": "true"},
+    )
+    assert cleared.json() == {"count": 1}
+    async with sessions() as session:
+        assert late_id is not None and await session.get(Expense, late_id) is not None
+        assert await session.get(Expense, existing) is None
 
 
 @pytest.mark.asyncio

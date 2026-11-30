@@ -6,7 +6,11 @@ from typing import Literal
 import httpx
 from pydantic import SecretStr, TypeAdapter
 
-from spend_mind.schemas.expense import ExpenseDetail, ExpenseTransitionResponse
+from spend_mind.schemas.expense import (
+    ExpenseCount,
+    ExpenseDetail,
+    ExpenseTransitionResponse,
+)
 from spend_mind.schemas.expense_analytics_chat import (
     ExpenseAnalyticsAnswer,
     ExpenseAnalyticsQuestion,
@@ -263,6 +267,49 @@ class BackendClient:
         except (TimeoutError, httpx.TimeoutException):
             kind = ExpenseRequestError.TIMEOUT
         except (httpx.HTTPError, ValueError):
+            kind = ExpenseRequestError.UNAVAILABLE
+        raise ExpenseRequestFailed(kind)
+
+    async def preview_expense_clear(self, telegram_user_id: int) -> tuple[int, str]:
+        response = await self._expense_clear_request(telegram_user_id, None)
+        tag = response.headers.get("ETag", "")
+        if not re.fullmatch(r'"[0-9a-f]{64}"', tag):
+            raise ExpenseRequestFailed(ExpenseRequestError.UNAVAILABLE)
+        return self._read_expense_count(response), tag
+
+    async def clear_expenses(self, telegram_user_id: int, etag: str) -> int:
+        response = await self._expense_clear_request(telegram_user_id, etag)
+        return self._read_expense_count(response)
+
+    @staticmethod
+    def _read_expense_count(response: httpx.Response) -> int:
+        try:
+            return ExpenseCount.model_validate_json(response.content).count
+        except ValueError:
+            raise ExpenseRequestFailed(ExpenseRequestError.UNAVAILABLE) from None
+
+    async def _expense_clear_request(
+        self, telegram_user_id: int, etag: str | None
+    ) -> httpx.Response:
+        path = "/internal/expenses"
+        headers = self._headers(telegram_user_id)
+        try:
+            if etag is None:
+                response = await self._client.get(
+                    f"{path}/clear-preview", headers=headers
+                )
+            else:
+                response = await self._client.delete(
+                    path,
+                    params={"confirm": "true"},
+                    headers=headers | {"If-Match": etag},
+                )
+            if response.status_code == 200:
+                return response
+            kind = expense_response_error(response, recognition=True)
+        except httpx.TimeoutException:
+            kind = ExpenseRequestError.TIMEOUT
+        except httpx.HTTPError:
             kind = ExpenseRequestError.UNAVAILABLE
         raise ExpenseRequestFailed(kind)
 

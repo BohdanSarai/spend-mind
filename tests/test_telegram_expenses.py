@@ -95,7 +95,9 @@ def update(user_id: int, chat_type: str = "private", **fields: object) -> Update
     )
 
 
-def callback_update(data: str, *, chat_type: str = "private") -> Update:
+def callback_update(
+    data: str, *, chat_type: str = "private", sender_id: int = 123
+) -> Update:
     message = update(44, chat_type, text="Preview").model_dump(
         mode="json", by_alias=True
     )["message"]
@@ -106,7 +108,7 @@ def callback_update(data: str, *, chat_type: str = "private") -> Update:
                 "id": "callback",
                 "data": data,
                 "chat_instance": "instance",
-                "from": {"id": 123, "is_bot": False, "first_name": "Callback"},
+                "from": {"id": sender_id, "is_bot": False, "first_name": "Callback"},
                 "message": message,
             },
         }
@@ -117,6 +119,77 @@ def dispatcher() -> Dispatcher:
     result = Dispatcher()
     result.include_router(expenses.create_expense_router())
     return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["confirm", "cancel", "expired", "stale"])
+async def test_clear_command_and_confirmation_are_user_bound_and_single_use(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    answer, ack = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(Message, "answer", answer)
+    monkeypatch.setattr(Message, "edit_reply_markup", AsyncMock())
+    monkeypatch.setattr(CallbackQuery, "answer", ack)
+    current_time = 100.0
+
+    def clock() -> float:
+        return current_time
+
+    monkeypatch.setattr(expenses, "monotonic", clock)
+    backend = Mock(
+        get_expense=AsyncMock(return_value=(detail(), TAG)),
+        preview_expense_clear=AsyncMock(return_value=(3, TAG)),
+        clear_expenses=AsyncMock(
+            return_value=3,
+            side_effect=ExpenseRequestFailed(ExpenseRequestError.STALE)
+            if action == "stale"
+            else None,
+        ),
+        process_text=AsyncMock(),
+        edit_expense=AsyncMock(),
+    )
+    router = dispatcher()
+    active_users: set[int] = set()
+    async with Bot(token=TOKEN) as bot:
+
+        async def feed(incoming: Update) -> None:
+            await router.feed_update(
+                bot, incoming, backend=backend, active_users=active_users
+            )
+
+        await feed(callback_update(button(2)))
+        await feed(update(123, text="/clear_expenses"))
+        keyboard = answer.await_args.kwargs["reply_markup"].inline_keyboard[0]
+        assert [item.text for item in keyboard] == ["Видалити всі витрати", "Скасувати"]
+        assert (
+            "3" in answer.await_args.args[0]
+            and "неможливо скасувати" in answer.await_args.args[0]
+        )
+        old_button = keyboard[0].callback_data
+        await feed(update(123, text="/clear_expenses"))
+        keyboard = answer.await_args.kwargs["reply_markup"].inline_keyboard[0]
+        confirm, cancel = [item.callback_data for item in keyboard]
+        await feed(callback_update(old_button))
+        await feed(callback_update(confirm, sender_id=456))
+        backend.clear_expenses.assert_not_awaited()
+        if action == "expired":
+            current_time += 120
+        await feed(callback_update(cancel if action == "cancel" else confirm))
+        await feed(callback_update(confirm))
+
+    assert backend.preview_expense_clear.await_count == 2
+    assert all(
+        call.args == (123,) for call in backend.preview_expense_clear.await_args_list
+    )
+    backend.edit_expense.assert_not_awaited()
+    backend.process_text.assert_not_awaited()
+    if action in {"confirm", "stale"}:
+        backend.clear_expenses.assert_awaited_once_with(123, TAG)
+    else:
+        backend.clear_expenses.assert_not_awaited()
+    assert ack.await_args.args == (expenses.CLEAR_EXPIRED_REPLY,)
+    if action == "stale":
+        assert "Список витрат змінився" in answer.await_args.args[0]
 
 
 @pytest.mark.asyncio

@@ -193,6 +193,10 @@ class ExpenseTransitionResponse(BaseModel):
     amount_uah: Decimal | None
 
 
+class ExpenseCount(BaseModel):
+    count: Annotated[int, Field(ge=0)]
+
+
 class ExpenseDetail(ExpenseResponse):
     exchange_rate: Decimal | None
     amount_uah: Decimal | None

@@ -1,7 +1,19 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Date, DateTime, cast, delete, func, select, tuple_, update
+from sqlalchemy import (
+    ARRAY,
+    Date,
+    DateTime,
+    Integer,
+    any_,
+    cast,
+    delete,
+    func,
+    select,
+    tuple_,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
@@ -99,6 +111,28 @@ async def delete_owned_expense(
 ) -> None:
     await session.execute(
         delete(Expense).where(Expense.id == expense_id, Expense.user_id == user_id)
+    )
+
+
+async def owned_expense_ids(
+    session: AsyncSession, user_id: int, *, lock: bool = False
+) -> list[int]:
+    statement = (
+        select(Expense.id).where(Expense.user_id == user_id).order_by(Expense.id)
+    )
+    if lock:
+        statement = statement.with_for_update()
+    return list(await session.scalars(statement))
+
+
+async def delete_owned_expenses(
+    session: AsyncSession, user_id: int, expense_ids: list[int]
+) -> None:
+    await session.execute(
+        delete(Expense).where(
+            Expense.user_id == user_id,
+            Expense.id == any_(cast(expense_ids, ARRAY(Integer))),
+        )
     )
 
 
