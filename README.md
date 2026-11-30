@@ -9,7 +9,21 @@ Manually entering receipts takes time, and reading a receipt correctly does not 
 ## Demo
 
 - **Telegram bot**: [SpendMindAssistantBot](https://t.me/SpendMindAssistantBot). Send `/start` to begin.
-- **Screenshots** · Space for text entry, receipt review with confirmation buttons, and an analytics reply.
+- **Text expense recognition** — Send a purchase description as ordinary text and review the extracted draft.
+
+  ![Text expense recognition](docs/screenshots/text-expense.png)
+
+- **AI-assisted expense editing** — Clarify a pending draft with AI and review the updated version.
+
+  ![AI-assisted expense editing](docs/screenshots/expense-edit.png)
+
+- **Receipt recognition** — Upload a receipt photo and review the recognized items and totals.
+
+  ![Receipt recognition](docs/screenshots/receipt-expense.png)
+
+- **Natural language expense analytics** — Ask a spending question in plain language and receive an answer based on confirmed expenses.
+
+  ![Natural language expense analytics](docs/screenshots/analytics.png)
 - **Demo video** · Space for a walkthrough from recording a purchase to querying confirmed spending.
 
 ## Implemented Features
