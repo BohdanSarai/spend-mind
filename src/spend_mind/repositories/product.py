@@ -15,16 +15,26 @@ async def find_product_by_name(session: AsyncSession, name: str) -> Product | No
     )
 
 
-async def get_or_create_product(
-    session: AsyncSession, name: str, product_type_id: int
-) -> Product:
+async def insert_product_if_absent(
+    session: AsyncSession,
+    name: str,
+    product_type_id: int,
+    *,
+    embedding: list[float] | None = None,
+) -> Product | None:
     statement = (
         insert(Product)
-        .values(name=name, product_type_id=product_type_id)
+        .values(name=name, product_type_id=product_type_id, embedding=embedding)
         .on_conflict_do_nothing(constraint="uq_products_normalized_name")
         .returning(Product)
     )
-    product = await session.scalar(statement)
+    return await session.scalar(statement)
+
+
+async def get_or_create_product(
+    session: AsyncSession, name: str, product_type_id: int
+) -> Product:
+    product = await insert_product_if_absent(session, name, product_type_id)
     if product is not None:
         return product
     # READ COMMITTED gives this separate statement a snapshot of the winner.

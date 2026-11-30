@@ -1,4 +1,4 @@
-from sqlalchemy import Integer, String, UniqueConstraint
+from sqlalchemy import CheckConstraint, Integer, String, Text
 
 from spend_mind.models import Base, ProductType
 
@@ -18,10 +18,21 @@ def test_product_type_columns_and_constraints() -> None:
     assert isinstance(table.c.name.type, String)
     assert table.c.name.type.length == 100
     assert not table.c.name.nullable
+    normalized = table.c.normalized_name
+    assert isinstance(normalized.type, Text)
+    assert normalized.type.collation == "C"
+    assert not normalized.nullable
+    assert normalized.computed.persisted is True
+    assert str(normalized.computed.sqltext) == "normalize_product_name(name)"
 
-    unique_constraints = {
-        constraint.name: list(constraint.columns.keys())
+    (index,) = table.indexes
+    assert index.name == "uq_product_types_normalized_name"
+    assert index.unique
+    assert list(index.expressions) == [normalized]
+    (check,) = (
+        constraint
         for constraint in table.constraints
-        if isinstance(constraint, UniqueConstraint)
-    }
-    assert unique_constraints == {"uq_product_types_name": ["name"]}
+        if isinstance(constraint, CheckConstraint)
+    )
+    assert check.name == "ck_product_types_normalized_name_nonempty"
+    assert str(check.sqltext) == "normalize_product_name(name) <> ''"

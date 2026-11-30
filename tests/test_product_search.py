@@ -1,6 +1,8 @@
 import asyncio
+import json
 import os
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -18,7 +20,8 @@ from spend_mind.repositories.product import (
     get_or_create_product,
     search_nearest_products,
 )
-from spend_mind.services import product_search
+from spend_mind.schemas.product_catalog import ProductCatalogDecision
+from spend_mind.services import product_catalog, product_search
 
 
 def vector(first: float, second: float = 0) -> list[float]:
@@ -43,6 +46,19 @@ async def sessions() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
         yield async_sessionmaker(engine)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["", "  \t\u00a0\u202f"])
+async def test_product_type_rejects_empty_normalized_name(
+    sessions: async_sessionmaker[AsyncSession], name: str
+) -> None:
+    async with sessions() as session:
+        session.add(ProductType(name=name))
+        with pytest.raises(
+            IntegrityError, match="ck_product_types_normalized_name_nonempty"
+        ):
+            await session.flush()
 
 
 @pytest.mark.asyncio
@@ -272,3 +288,292 @@ async def test_openai_failure_does_not_start_database_search() -> None:
         await product_search.search_products(factory, client, "Кава")
     assert caught.value.kind is OpenAIErrorKind.TIMEOUT
     factory.begin.assert_not_called()
+
+
+@pytest_asyncio.fixture
+async def catalog_tag(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[str]:
+    tag = uuid4().hex
+    try:
+        yield tag
+    finally:
+        async with sessions.begin() as session:
+            await session.execute(delete(Product).where(Product.name.icontains(tag)))
+            await session.execute(
+                delete(ProductType).where(ProductType.name.icontains(tag))
+            )
+
+
+@pytest.mark.asyncio
+async def test_catalogue_preserves_original_and_reuses_normalized_type(
+    sessions: async_sessionmaker[AsyncSession], catalog_tag: str
+) -> None:
+    original = f"  Кефір {catalog_tag} 2,5%  "
+    type_name = f"Молочні продукти {catalog_tag}"
+    async with sessions.begin() as session:
+        kind = ProductType(name=type_name)
+        session.add(kind)
+        await session.flush()
+        type_id = kind.id
+
+    factory = Mock(wraps=sessions)
+    active = False
+
+    @asynccontextmanager
+    async def begin() -> AsyncIterator[AsyncSession]:
+        nonlocal active
+        async with sessions.begin() as session:
+            active = True
+            try:
+                yield session
+            finally:
+                active = False
+
+    async def embed(name: str) -> list[float]:
+        assert not active
+        assert name == original
+        return vector(1)
+
+    async def decide(input_text: str, **kwargs: object) -> ProductCatalogDecision:
+        assert not active
+        assert kwargs["schema"] is ProductCatalogDecision
+        payload = json.loads(input_text)
+        assert payload["product_name"] == original
+        assert {"id": type_id, "name": type_name} in payload["product_types"]
+        return ProductCatalogDecision(
+            candidate_id=None, product_type_id=None, new_type_name=type_name.upper()
+        )
+
+    factory.begin.side_effect = begin
+    client = Mock(
+        create_embedding=AsyncMock(side_effect=embed),
+        create_structured_response=AsyncMock(side_effect=decide),
+    )
+    created = await product_catalog.catalogue_product(factory, client, original)
+    exact = await product_catalog.catalogue_product(
+        factory, client, original.strip().upper().replace(",", ".")
+    )
+    assert created.created and not exact.created
+    assert created.product_id == exact.product_id
+    client.create_embedding.assert_awaited_once()
+    client.create_structured_response.assert_awaited_once()
+    async with sessions() as session:
+        result = await session.get(Product, created.product_id)
+        assert result is not None
+        assert result.name == original
+        assert result.product_type_id == type_id
+        assert list(result.embedding) == vector(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "selection", ["candidate", "different_fat", "unknown_type", "existing_type"]
+)
+async def test_catalogue_validates_ai_selections(
+    sessions: async_sessionmaker[AsyncSession], catalog_tag: str, selection: str
+) -> None:
+    query = f"Молоко 900 мл 2,5% {catalog_tag}"
+    async with sessions.begin() as session:
+        kind = ProductType(name=f"Молочні {catalog_tag}")
+        candidate = Product(
+            name=f"Молоко 2.5% 900 мл {catalog_tag}",
+            product_type=kind,
+            embedding=vector(1),
+        )
+        different = Product(
+            name=f"Молоко 3.2% 900 мл {catalog_tag}",
+            product_type=kind,
+            embedding=vector(1),
+        )
+        session.add_all([candidate, different])
+        await session.flush()
+        candidate_id, different_id, kind_id = candidate.id, different.id, kind.id
+
+    async def decide(input_text: str, **kwargs: object) -> ProductCatalogDecision:
+        ids = {entry["id"] for entry in json.loads(input_text)["candidates"]}
+        assert candidate_id in ids
+        assert different_id not in ids
+        return ProductCatalogDecision(
+            candidate_id={"candidate": candidate_id, "different_fat": different_id}.get(
+                selection
+            ),
+            product_type_id={"unknown_type": -1, "existing_type": kind_id}.get(
+                selection
+            ),
+            new_type_name=None,
+        )
+
+    client = Mock(
+        create_embedding=AsyncMock(return_value=vector(1)),
+        create_structured_response=AsyncMock(side_effect=decide),
+    )
+    if selection in {"different_fat", "unknown_type"}:
+        with pytest.raises(OpenAIRequestFailed) as error:
+            await product_catalog.catalogue_product(sessions, client, query)
+        assert error.value.kind is OpenAIErrorKind.INVALID_OUTPUT
+        async with sessions() as session:
+            assert await find_product_by_name(session, query) is None
+    else:
+        result = await product_catalog.catalogue_product(sessions, client, query)
+        assert result.created is (selection == "existing_type")
+        if selection == "candidate":
+            assert result.product_id == candidate_id
+        else:
+            async with sessions() as session:
+                row = await session.get(Product, result.product_id)
+                assert row is not None and row.product_type_id == kind_id
+
+
+def test_numeric_characteristics_preserve_values_and_multiplicity() -> None:
+    extract = product_catalog.numeric_characteristics
+    assert extract("2 × 2,5% 900 мл") == extract("900 мл 2.5% × 2")
+    assert extract("2 × 2 × 900 мл") != extract("2 × 900 мл")
+    assert extract("900 мл 2,5%") != extract("900 мл 3,2%")
+
+
+@pytest.mark.asyncio
+async def test_catalogue_accepts_new_type_when_existing_type_is_unrelated(
+    sessions: async_sessionmaker[AsyncSession], catalog_tag: str
+) -> None:
+    async with sessions.begin() as session:
+        existing = ProductType(name=f"Молоко {catalog_tag}")
+        session.add(existing)
+        await session.flush()
+        existing_id = existing.id
+
+    new_name = f"Хлібобулочні вироби {catalog_tag}"
+
+    async def decide(input_text: str, **kwargs: object) -> ProductCatalogDecision:
+        assert existing_id in {
+            entry["id"] for entry in json.loads(input_text)["product_types"]
+        }
+        return ProductCatalogDecision(
+            candidate_id=None, product_type_id=None, new_type_name=new_name
+        )
+
+    client = Mock(
+        create_embedding=AsyncMock(return_value=vector(1)),
+        create_structured_response=AsyncMock(side_effect=decide),
+    )
+    result = await product_catalog.catalogue_product(
+        sessions, client, f"Хліб житній {catalog_tag}"
+    )
+    assert result.created
+    client.create_embedding.assert_awaited_once()
+    client.create_structured_response.assert_awaited_once()
+    async with sessions() as session:
+        row = await session.get(Product, result.product_id)
+        assert row is not None and row.product_type_id != existing_id
+        kind = await session.get(ProductType, row.product_type_id)
+        assert kind is not None and kind.name == new_name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_product", [True, False])
+async def test_catalogue_concurrent_inserts(
+    sessions: async_sessionmaker[AsyncSession],
+    catalog_tag: str,
+    monkeypatch: pytest.MonkeyPatch,
+    same_product: bool,
+) -> None:
+    barrier = asyncio.Barrier(2)
+    if same_product:
+        original_insert = product_catalog.product.insert_product_if_absent
+
+        async def insert_together(*args: object, **kwargs: object) -> Product | None:
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+            return await original_insert(*args, **kwargs)
+
+        monkeypatch.setattr(
+            product_catalog.product, "insert_product_if_absent", insert_together
+        )
+    else:
+        original_type_insert = product_catalog.product_type.get_or_create_product_type
+
+        async def insert_types_together(session: AsyncSession, name: str) -> int:
+            await asyncio.wait_for(barrier.wait(), timeout=5)
+            return await original_type_insert(session, name)
+
+        monkeypatch.setattr(
+            product_catalog.product_type,
+            "get_or_create_product_type",
+            insert_types_together,
+        )
+
+    def client(type_name: str) -> Mock:
+        decision = ProductCatalogDecision(
+            candidate_id=None, product_type_id=None, new_type_name=type_name
+        )
+        return Mock(
+            create_embedding=AsyncMock(return_value=vector(1)),
+            create_structured_response=AsyncMock(return_value=decision),
+        )
+
+    results = await asyncio.gather(
+        product_catalog.catalogue_product(
+            sessions, client(f"Молочні {catalog_tag}"), f"Молоко {catalog_tag}"
+        ),
+        product_catalog.catalogue_product(
+            sessions,
+            client(f"{'Інший тип' if same_product else 'МОЛОЧНІ'} {catalog_tag}"),
+            f"{'МОЛОКО' if same_product else 'Кефір'} {catalog_tag}",
+        ),
+    )
+    assert sum(result.created for result in results) == (1 if same_product else 2)
+    assert (results[0].product_id == results[1].product_id) is same_product
+    async with sessions() as session:
+        types = (
+            await session.scalars(
+                select(ProductType.id).where(ProductType.name.icontains(catalog_tag))
+            )
+        ).all()
+        assert len(types) == 1
+
+
+@pytest.mark.asyncio
+async def test_catalogue_rolls_back_type_when_product_insert_fails(
+    sessions: async_sessionmaker[AsyncSession],
+    catalog_tag: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = f"Молоко {catalog_tag}"
+    type_name = f"Молочні {catalog_tag}"
+    decision = ProductCatalogDecision(
+        candidate_id=None, product_type_id=None, new_type_name=type_name
+    )
+    client = Mock(
+        create_embedding=AsyncMock(return_value=vector(1)),
+        create_structured_response=AsyncMock(return_value=decision),
+    )
+    monkeypatch.setattr(
+        product_catalog.product,
+        "insert_product_if_absent",
+        AsyncMock(side_effect=RuntimeError("insert failed")),
+    )
+    with pytest.raises(RuntimeError, match="insert failed"):
+        await product_catalog.catalogue_product(sessions, client, name)
+    async with sessions() as session:
+        assert await find_product_by_name(session, name) is None
+        assert (
+            await session.scalar(
+                select(ProductType.id).where(ProductType.name == type_name)
+            )
+            is None
+        )
+
+
+@pytest.mark.asyncio
+async def test_catalogue_ai_failure_leaves_no_writes(
+    sessions: async_sessionmaker[AsyncSession], catalog_tag: str
+) -> None:
+    name = f"Молоко {catalog_tag}"
+    client = Mock(
+        create_embedding=AsyncMock(return_value=vector(1)),
+        create_structured_response=AsyncMock(
+            side_effect=OpenAIRequestFailed(OpenAIErrorKind.REFUSAL)
+        ),
+    )
+    with pytest.raises(OpenAIRequestFailed) as error:
+        await product_catalog.catalogue_product(sessions, client, name)
+    assert error.value.kind is OpenAIErrorKind.REFUSAL
+    async with sessions() as session:
+        assert await find_product_by_name(session, name) is None
