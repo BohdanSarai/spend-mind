@@ -30,6 +30,7 @@ class ExpenseItem(Base):
         Integer, ForeignKey("products.id", ondelete="RESTRICT"), nullable=True
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    catalogue_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     quantity: Mapped[Decimal] = mapped_column(
         Numeric(12, 3), nullable=False, server_default=text("1")
     )

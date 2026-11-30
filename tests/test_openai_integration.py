@@ -460,10 +460,9 @@ async def test_structured_response_uses_strict_schema_and_separate_instructions(
         schema = body["text"]["format"]
         assert schema["type"] == "json_schema" and schema["strict"] is True
         assert schema["schema"]["additionalProperties"] is False
-        assert (
-            schema["schema"]["$defs"]["ExtractedExpenseItem"]["additionalProperties"]
-            is False
-        )
+        item_schema = schema["schema"]["$defs"]["ExtractedExpenseItem"]
+        assert item_schema["additionalProperties"] is False
+        assert "catalogue_name" in item_schema["required"]
         assert "user_id" not in schema["schema"]["properties"]
         assert "status" not in schema["schema"]["properties"]
         return httpx2.Response(
@@ -504,8 +503,9 @@ async def test_structured_image_request_passes_image_and_disables_storage(
         assert "receipt_discount" in schema["schema"]["properties"]
         assert "discount_basis" in schema["schema"]["properties"]
         item_schema = schema["schema"]["$defs"]["ExtractedImageExpenseItem"]
-        assert {"item_discount", "discount_basis"} <= item_schema["properties"].keys()
-        assert {"item_discount", "discount_basis"} <= set(item_schema["required"])
+        item_fields = {"catalogue_name", "item_discount", "discount_basis"}
+        assert item_fields <= item_schema["properties"].keys()
+        assert item_fields <= set(item_schema["required"])
         return httpx2.Response(
             200, json={"id": "resp_test", "object": "response", "status": "incomplete"}
         )

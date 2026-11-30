@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     Header,
     HTTPException,
@@ -50,6 +51,7 @@ from spend_mind.services import (
     expense,
     expense_analytics,
     expense_analytics_chat,
+    expense_catalogue,
     expense_recognition,
     text_message,
 )
@@ -107,9 +109,30 @@ async def transition(
 
 @router.post("/{expense_id}/confirm")
 async def confirm_expense(
-    expense_id: ExpenseId, actor: Actor, session: Session
+    expense_id: ExpenseId,
+    actor: Actor,
+    session: Session,
+    request: Request,
+    background_tasks: BackgroundTasks,
 ) -> ExpenseTransitionResponse:
-    return await transition(session, actor, expense_id, ExpenseStatus.CONFIRMED)
+    try:
+        record, changed = await expense.transition_expense_with_change(
+            session, actor, expense_id, ExpenseStatus.CONFIRMED
+        )
+    except expense.ExpenseTransitionFailed as exc:
+        raise HTTPException(
+            status_code=TRANSITION_STATUS_CODES[exc.reason], detail=exc.reason.value
+        ) from exc
+    client = getattr(request.app.state, "openai_responses", None)
+    if changed and client is not None:
+        background_tasks.add_task(
+            expense_catalogue.catalogue_confirmed_expense,
+            request.app.state.session_factory,
+            client,
+            record.id,
+            record.user_id,
+        )
+    return ExpenseTransitionResponse.model_validate(record)
 
 
 @router.post("/{expense_id}/reject")

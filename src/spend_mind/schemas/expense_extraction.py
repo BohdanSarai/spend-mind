@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
-from spend_mind.schemas.expense import ExpenseResponse
+from spend_mind.schemas.expense import ExpenseItemCreate, ExpenseResponse
 
 
 class ClarificationReason(StrEnum):
@@ -24,6 +24,11 @@ class ExtractedExpenseItem(BaseModel):
     quantity: str | None
     unit: str | None
     amount: str | None
+    catalogue_name: str | None = None
+
+
+class RecognizedExpenseItemCreate(ExpenseItemCreate):
+    catalogue_name: str | None = None
 
 
 class ExtractedExpense(BaseModel):

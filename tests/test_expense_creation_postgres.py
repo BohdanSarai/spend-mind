@@ -20,7 +20,7 @@ from spend_mind.config import Settings
 from spend_mind.integrations import nbu
 from spend_mind.integrations.openai import OpenAIErrorKind, OpenAIRequestFailed
 from spend_mind.main import app
-from spend_mind.models import Category, Expense, ExpenseItem
+from spend_mind.models import Category, Expense, ExpenseItem, Product, ProductType
 from spend_mind.repositories import expense as expense_repository
 from spend_mind.repositories import expense_item as item_repository
 from spend_mind.routers import image_upload
@@ -36,7 +36,9 @@ from spend_mind.schemas.expense_extraction import (
 )
 from spend_mind.schemas.text_message import TextIntent
 from spend_mind.services import expense as expense_service
-from spend_mind.services import expense_recognition, text_message
+from spend_mind.services import expense_catalogue, expense_recognition, text_message
+from spend_mind.services.catalogue_name import validated_catalogue_name
+from spend_mind.services.product_catalog import CatalogProduct
 from spend_mind.services.user_registration import register_user
 
 ENDPOINT = "/internal/expenses"
@@ -165,6 +167,65 @@ def image_bytes() -> bytes:
     with Image.new("RGB", (8, 8)) as image:
         image.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separate_payments", [False, True])
+async def test_recognize_text_distinguishes_line_prices_from_separate_payments(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    separate_payments: bool,
+) -> None:
+    client, token = api
+    owner, user_id, _ = await add_user(sessions, token)
+    if separate_payments:
+        message = (
+            "Молоко за 50 грн оплатив окремо, потім іншим чеком купив молоко за 45 грн"
+        )
+        candidate = extraction(
+            clarification_reason=ClarificationReason.MULTIPLE_TRANSACTIONS, items=[]
+        )
+    else:
+        message = "Купив молоко 3,2% 900 мл за 50 грн і молоко 2.5% 900 мл за 45 грн"
+        candidate = extraction(
+            items=[
+                ExtractedExpenseItem(
+                    name="молоко 3,2% 900 мл", amount="50", unit=None, quantity=None
+                ),
+                ExtractedExpenseItem(
+                    name="молоко 2.5% 900 мл", amount="45", unit=None, quantity=None
+                ),
+            ]
+        )
+    adapter = Mock(create_structured_response=AsyncMock(return_value=candidate))
+    monkeypatch.setattr(app.state, "openai_responses", adapter, raising=False)
+
+    response = await client.post(RECOGNITION, headers=owner, json={"text": message})
+    assert adapter.create_structured_response.await_args.args == (message,)
+    assert (
+        message in adapter.create_structured_response.await_args.kwargs["instructions"]
+    )
+    async with sessions() as session:
+        records = (
+            await session.scalars(select(Expense).where(Expense.user_id == user_id))
+        ).all()
+    if separate_payments:
+        assert response.status_code == 200
+        assert response.json()["reason"] == "multiple_transactions"
+        assert records == []
+    else:
+        assert response.status_code == 201
+        result = response.json()["expense"]
+        assert Decimal(result["total_amount"]) == Decimal("95.00")
+        assert result["currency"] == "UAH"
+        assert [
+            (item["name"], Decimal(item["amount"])) for item in result["items"]
+        ] == [
+            ("молоко 3,2% 900 мл", Decimal("50.00")),
+            ("молоко 2.5% 900 мл", Decimal("45.00")),
+        ]
+        assert len(records) == 1 and records[0].status == "pending"
 
 
 @pytest.mark.asyncio
@@ -299,6 +360,232 @@ def image_extraction(**overrides: object) -> ExtractedImageExpense:
         | {"receipt_discount": "5.00", "discount_basis": "before_discount"}
         | overrides
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image", [False, True])
+async def test_confirmation_catalogues_safe_recognized_labels_after_commit(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    image: bool,
+) -> None:
+    client, token = api
+    owner, _, category_id = await add_user(sessions, token)
+    other, _, _ = await add_user(sessions, token)
+    candidate_items = [
+        ExtractedExpenseItem(
+            name=name, catalogue_name=label, amount="1", unit=None, quantity=None
+        )
+        for name, label in [
+            ("Іван Петренко", "іван петренко"),
+            ("Чай чорний", "Чай чорний"),
+            ("молоко 2,5% 900 мл", "молоко"),
+        ]
+    ]
+    adapter = Mock(
+        create_structured_response=AsyncMock(
+            return_value=image_extraction(
+                items=candidate_items,
+                total_amount="3",
+                receipt_discount=None,
+                discount_basis=None,
+            )
+            if image
+            else extraction(items=candidate_items)
+        )
+    )
+    monkeypatch.setattr(app.state, "openai_responses", adapter, raising=False)
+    async with sessions.begin() as session:
+        kind = ProductType(name=f"Catalogue fixture {token_urlsafe()}")
+        product = Product(
+            name=f"Catalogue fixture {token_urlsafe()}", product_type=kind
+        )
+        session.add(product)
+        await session.flush()
+        product_id = product.id
+    if image:
+        response = await client.post(
+            IMAGE_RECOGNITION,
+            headers=owner,
+            files={"image": ("receipt.png", image_bytes())},
+        )
+    else:
+        response = await client.post(
+            RECOGNITION, headers=owner, json={"text": "fixture"}
+        )
+    assert response.status_code == 201, response.text
+    assert all(
+        "catalogue_name" not in item for item in response.json()["expense"]["items"]
+    )
+    expense_id = response.json()["expense"]["id"]
+    async with sessions.begin() as session:
+        items = (
+            await session.scalars(
+                select(ExpenseItem)
+                .where(ExpenseItem.expense_id == expense_id)
+                .order_by(ExpenseItem.id)
+            )
+        ).all()
+        assert [item.catalogue_name for item in items] == [
+            None,
+            "Чай чорний",
+            "молоко 2,5% 900 мл",
+        ]
+        items[-1].category_id = category_id
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def catalogue(
+        factory: async_sessionmaker[AsyncSession], client: object, label: str
+    ) -> CatalogProduct:
+        async with factory() as session:
+            assert (
+                await session.scalar(
+                    select(Expense.status).where(Expense.id == expense_id)
+                )
+                == "confirmed"
+            )
+        if label == "Чай чорний":
+            started.set()
+            await release.wait()
+            raise OpenAIRequestFailed(OpenAIErrorKind.CONNECTION)
+        return CatalogProduct(product_id, False)
+
+    search = AsyncMock(side_effect=catalogue)
+    monkeypatch.setattr(expense_catalogue, "catalogue_product", search)
+    path = f"{ENDPOINT}/{expense_id}/confirm"
+    assert (await client.post(path, headers=other)).status_code == 404
+    search.assert_not_awaited()
+    async with asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(client.post(path, headers=owner))
+        async with asyncio.timeout(5):
+            await started.wait()
+            assert (await client.post(path, headers=owner)).status_code == 200
+        release.set()
+    assert first.result().status_code == 200
+    assert [call.args[-1] for call in search.await_args_list] == [
+        "Чай чорний",
+        "молоко 2,5% 900 мл",
+    ]
+    adapter.create_structured_response.assert_awaited_once()
+    async with sessions() as session:
+        items = (
+            await session.scalars(
+                select(ExpenseItem)
+                .where(ExpenseItem.expense_id == expense_id)
+                .order_by(ExpenseItem.id)
+            )
+        ).all()
+        assert [item.product_id for item in items] == [None, None, product_id]
+        assert items[-1].name == "молоко 2,5% 900 мл"
+        assert items[-1].category_id == category_id
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Іван Петренко",
+        "user@example.org",
+        "Телефон 380501234567",
+        "вул. Миру",
+        "Кава замовлення 123",
+        "Кава 12345 мл",
+    ],
+)
+def test_catalogue_name_blocks_private_patterns(label: str) -> None:
+    assert validated_catalogue_name(label, label) is None
+    assert validated_catalogue_name("Кава", "Чай") is None
+
+
+@pytest.mark.parametrize(
+    ("candidate", "original", "expected"),
+    [
+        ("молоко", "молоко 2,5% 900 мл", "молоко 2,5% 900 мл"),
+        ("кава Lavazza", "кава Lavazza 250 г", "кава Lavazza 250 г"),
+        ("кава", "кава Lavazza 250 г", None),
+        ("кава", "кава іван", None),
+        (
+            "кава Lavazza 250 г",
+            "кава Lavazza 250 г (замовлення 123456)",
+            "кава Lavazza 250 г",
+        ),
+        ("кава", "кава 250 г (замовлення 123456)", "кава 250 г"),
+        ("кава", "кава (замовлення 123456, упаковка 250 г)", None),
+        ("кава", "кава 123456", None),
+        ("кава", "кава (для івана)", None),
+        (None, "молоко 2,5% 900 мл", None),
+    ],
+)
+def test_catalogue_label_cannot_silently_omit_characteristics(
+    candidate: str | None, original: str, expected: str | None
+) -> None:
+    assert validated_catalogue_name(candidate, original) == expected
+
+
+@pytest.mark.asyncio
+async def test_manual_catalogue_label_cannot_be_supplied_by_client(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, token = api
+    owner, _, _ = await add_user(sessions, token)
+    monkeypatch.setattr(app.state, "openai_responses", Mock(), raising=False)
+    search = AsyncMock()
+    monkeypatch.setattr(expense_catalogue, "catalogue_product", search)
+    data = payload() | {
+        "source": "manual",
+        "items": [
+            {"name": "Кава", "amount": "1.00", "catalogue_name": "Кава"},
+            {"name": "Чай", "amount": "2.00"},
+        ],
+    }
+    assert (await client.post(ENDPOINT, headers=owner, json=data)).status_code == 422
+    del data["items"][0]["catalogue_name"]
+    response = await client.post(ENDPOINT, headers=owner, json=data)
+    assert response.status_code == 201
+    expense_id = response.json()["id"]
+    response = await client.post(f"{ENDPOINT}/{expense_id}/confirm", headers=owner)
+    assert response.status_code == 200
+    search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_catalogue_job_times_out_without_undoing_confirmation(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, token = api
+    owner, _, _ = await add_user(sessions, token)
+    expense_id = await create_pending(client, owner)
+    async with sessions.begin() as session:
+        await session.execute(
+            update(ExpenseItem)
+            .where(ExpenseItem.expense_id == expense_id)
+            .values(catalogue_name=ExpenseItem.name)
+        )
+    monkeypatch.setattr(app.state, "openai_responses", Mock(), raising=False)
+    monkeypatch.setattr(expense_catalogue, "ITEM_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(expense_catalogue, "ITEM_LIMIT", 1)
+
+    async def stalled(*args: object) -> None:
+        await asyncio.Event().wait()
+
+    search = AsyncMock(side_effect=stalled)
+    monkeypatch.setattr(expense_catalogue, "catalogue_product", search)
+    response = await client.post(f"{ENDPOINT}/{expense_id}/confirm", headers=owner)
+    assert response.status_code == 200
+    assert response.json()["status"] == "confirmed"
+    assert "Expense catalogue item failed: TimeoutError" in caplog.text
+    search.assert_awaited_once()
+    async with sessions() as session:
+        assert (
+            await session.scalar(select(Expense.status).where(Expense.id == expense_id))
+            == "confirmed"
+        )
 
 
 @pytest.mark.asyncio

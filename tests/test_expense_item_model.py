@@ -14,6 +14,7 @@ def test_expense_item_columns_and_keys() -> None:
     table = ExpenseItem.__table__
     columns = table.c
     assert {column.name for column in columns if column.nullable} == {
+        "catalogue_name",
         "category_id",
         "product_id",
         "unit",
@@ -35,7 +36,11 @@ def test_expense_item_columns_and_keys() -> None:
             f"fk_expense_items_{column.name}_{parent.__tablename__}"
         )
 
-    for column, length in [(columns.name, 255), (columns.unit, 30)]:
+    for column, length in [
+        (columns.name, 255),
+        (columns.catalogue_name, 255),
+        (columns.unit, 30),
+    ]:
         assert isinstance(column.type, String)
         assert column.type.length == length
 

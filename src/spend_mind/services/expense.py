@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from spend_mind.integrations import nbu
 from spend_mind.models import Expense, ExpenseItem
-from spend_mind.models.expense import ExpenseStatus
+from spend_mind.models.expense import ExpenseSource, ExpenseStatus
 from spend_mind.repositories import category, expense, user
 from spend_mind.schemas.currency import SUPPORTED_CURRENCY_CODES
 from spend_mind.schemas.expense import (
@@ -106,7 +106,11 @@ def build_expense_items(
 
 
 async def create_expense(
-    session: AsyncSession, telegram_user_id: int, payload: ExpenseCreate
+    session: AsyncSession,
+    telegram_user_id: int,
+    payload: ExpenseCreate,
+    *,
+    catalogue_names: list[str | None] | None = None,
 ) -> Expense:
     amounts = reconcile_item_amounts(payload)
     category_ids = {
@@ -123,6 +127,12 @@ async def create_expense(
             if owned_ids != category_ids:
                 raise ExpenseCreationFailed(ExpenseCreationError.CATEGORY_NOT_FOUND)
 
+        items = build_expense_items(payload.items, amounts)
+        if catalogue_names is not None:
+            if payload.source not in (ExpenseSource.TEXT, ExpenseSource.IMAGE):
+                raise ValueError("Catalogue labels require recognized expense items")
+            for item, catalogue_name in zip(items, catalogue_names, strict=True):
+                item.catalogue_name = catalogue_name
         record = Expense(
             user_id=owner.id,
             merchant=payload.merchant,
@@ -131,7 +141,7 @@ async def create_expense(
             expense_date=payload.expense_date,
             source=payload.source,
             status=ExpenseStatus.PENDING,
-            items=build_expense_items(payload.items, amounts),
+            items=items,
         )
         await expense.insert_expense(session, record)
     return record
@@ -329,6 +339,18 @@ async def transition_expense(
     expense_id: int,
     target: ExpenseStatus,
 ) -> Expense:
+    record, _ = await transition_expense_with_change(
+        session, telegram_user_id, expense_id, target
+    )
+    return record
+
+
+async def transition_expense_with_change(
+    session: AsyncSession,
+    telegram_user_id: int,
+    expense_id: int,
+    target: ExpenseStatus,
+) -> tuple[Expense, bool]:
     if target is not ExpenseStatus.CONFIRMED and target is not ExpenseStatus.REJECTED:
         raise ValueError("Target status must be CONFIRMED or REJECTED")
 
@@ -336,7 +358,7 @@ async def transition_expense(
         user_id = await get_expense_owner_id(session, telegram_user_id)
         record, kyiv_date = await get_owned_expense(session, expense_id, user_id)
         if is_already_in_target_state(record, target):
-            return record
+            return record, False
         snapshot = (record.currency, record.total_amount, record.expense_date)
         draft_etag = expense_etag(expense_detail(record))
 
@@ -351,7 +373,7 @@ async def transition_expense(
             async with session.begin():
                 current, _ = await get_owned_expense(session, expense_id, user_id)
                 if is_already_in_target_state(current, target):
-                    return current
+                    return current, False
             raise ExpenseTransitionFailed(
                 ExpenseTransitionError.RATE_UNAVAILABLE
             ) from exc
@@ -360,7 +382,7 @@ async def transition_expense(
         if target == ExpenseStatus.CONFIRMED:
             current, _ = await lock_expense_and_categories(session, expense_id, user_id)
             if is_already_in_target_state(current, target):
-                return current
+                return current, False
             if expense_etag(expense_detail(current)) != draft_etag:
                 raise ExpenseTransitionFailed(ExpenseTransitionError.EXPENSE_CHANGED)
         updated = await expense.transition_pending_expense(
@@ -373,8 +395,8 @@ async def transition_expense(
             amount_uah=amount_uah,
         )
         if updated is not None:
-            return updated
+            return updated, True
         current, _ = await get_owned_expense(session, expense_id, user_id)
         if is_already_in_target_state(current, target):
-            return current
+            return current, False
         raise ExpenseTransitionFailed(ExpenseTransitionError.EXPENSE_CHANGED)
