@@ -3,6 +3,7 @@ import logging
 import re
 from base64 import b64encode
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
@@ -87,6 +88,20 @@ digits to fit these limits. If any visible value exceeds the allowed precision,
 request clarification with invalid_financial_data.
 Use separate fields for quantity and unit. If a row says 0,125 кг, return
 quantity "0.125" and unit "кг". Never put a unit or decimal comma in quantity.
+Use quantity only for the amount actually purchased. Numbers in a product name
+describe the product, including package weight or volume, sachet counts, and fat
+percentage. Keep them in the name and do not use them as quantity or unit.
+For "молоко 2,5% 900 мл" without a separate purchase quantity, use null for
+quantity and unit. For "чай, 25 пакетиків × 2 упаковки", use quantity "2",
+unit "упаковки", and keep "25 пакетиків" in the name. For a weighed product with
+an explicitly purchased weight of 0,350 кг, use quantity "0.350" and unit "кг".
+Read the whole item block, including lines immediately above and below the name.
+A separate receipt line such as "2 × 23.40 =" below the name gives quantity "2"
+and a unit price of 23.40. If the printed line total beside it is 46.80, use
+amount "46.80". On other layouts, a quantity followed by X and a unit price
+may appear above the name. Read the printed extended total on the item row
+or its continuation, which may carry a tax letter. Do not use the price on
+the multiplier line as amount or default quantity to 1 when a multiplier is printed.
 If the printed line total is 24,90, return amount "24.90", not the unit price.
 For total_amount, use the final amount due, not a subtotal, tender or change.
 Use an unambiguous ISO currency code; never substitute a supported code for a
@@ -178,9 +193,24 @@ QUESTIONS = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class ImageReconciliation:
+    recognized_total: Decimal
+    calculated_totals: tuple[tuple[str, Decimal], ...]
+
+    def feedback(self) -> str:
+        totals = "; ".join(
+            f"{basis}: calculated_total={total:.2f}, "
+            f"delta_calculated_minus_recognized={total - self.recognized_total:.2f}"
+            for basis, total in self.calculated_totals
+        )
+        return f"recognized_total={self.recognized_total:.2f}; {totals}."
+
+
 class ImageClarification(ExpenseClarification):
     _stage: str = PrivateAttr()
     _validation_errors: tuple[str, ...] = PrivateAttr()
+    _reconciliation: ImageReconciliation | None = PrivateAttr(default=None)
 
 
 def clarification(
@@ -189,6 +219,7 @@ def clarification(
     *,
     stage: str,
     validation_error: ValidationError | None = None,
+    reconciliation: ImageReconciliation | None = None,
 ) -> ExpenseClarification:
     question = QUESTIONS[reason][candidate.language == "en"]
     if isinstance(candidate, ExtractedImageExpense):
@@ -222,6 +253,7 @@ def clarification(
         response = ImageClarification(reason=reason, question=question)
         response._stage = stage
         response._validation_errors = tuple(dict.fromkeys(errors))
+        response._reconciliation = reconciliation
         return response
     return ExpenseClarification(reason=reason, question=question)
 
@@ -371,7 +403,19 @@ def prepare_image_discounts(
             verified_basis = "after_discount"
         else:
             return clarification(
-                candidate, ClarificationReason.TOTAL_MISMATCH, stage="reconciliation"
+                candidate,
+                ClarificationReason.TOTAL_MISMATCH,
+                stage="reconciliation",
+                reconciliation=ImageReconciliation(
+                    total,
+                    (
+                        ("standalone discount already applied", subtotal),
+                        (
+                            "standalone discount not yet applied",
+                            subtotal - standalone_discount,
+                        ),
+                    ),
+                ),
             )
         if discount is not None and (
             discount != standalone_discount or basis != verified_basis
@@ -502,12 +546,20 @@ async def recognize_image(
                 return result
             fallback = result
             errors = ",".join(result._validation_errors) or "-"
+            totals = (
+                f" {result._reconciliation.feedback()}"
+                if result._reconciliation is not None
+                else ""
+            )
             corrected = await extract(
                 f"{instructions}\nReread this same image and return corrected structured data. "
                 f"The first extraction failed with reason={result.reason.value}, "
-                f"stage={result._stage}, validation_errors={errors}. "
-                "Verify the printed quantities, line totals, discount scope and final amount. "
-                "Do not alter or invent values to force a match. Ask for clarification if unreadable."
+                f"stage={result._stage}, validation_errors={errors}.{totals} "
+                "Verify the printed quantities, unit prices, line totals, discount scope and final amount "
+                "by rereading the image. The image is the sole source of financial data. "
+                "Use any reported difference only to locate a possible reading error. "
+                "Never change a price, quantity, discount or total just to make the arithmetic match. "
+                "Ask for clarification if any required value is unreadable."
             )
             fallback = None
             return await validate_and_save(corrected)
@@ -586,8 +638,19 @@ async def save_recognized_expense(
     except expense.ExpenseCreationFailed as exc:
         if exc.reason is not expense.ExpenseCreationError.TOTAL_MISMATCH:
             raise
+        reconciliation = None
+        if source == ExpenseSource.IMAGE:
+            calculated = sum((item.amount for item in payload.items), Decimal(0)) - (
+                payload.receipt_discount or Decimal(0)
+            )
+            reconciliation = ImageReconciliation(
+                payload.total_amount, (("after applicable discounts", calculated),)
+            )
         return clarification(
-            candidate, ClarificationReason.TOTAL_MISMATCH, stage="reconciliation"
+            candidate,
+            ClarificationReason.TOTAL_MISMATCH,
+            stage="reconciliation",
+            reconciliation=reconciliation,
         )
     response = ExpenseResponse.model_validate(record)
     if display_kyiv:

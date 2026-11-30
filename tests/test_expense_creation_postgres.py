@@ -369,6 +369,9 @@ def image_extraction(**overrides: object) -> ExtractedImageExpense:
         (None, None),
         ("quantity", "corrected"),
         ("total", "corrected"),
+        ("total", "invalid"),
+        ("standalone", "corrected"),
+        ("ai_total", "invalid"),
         ("quantity", "invalid"),
         ("quantity", "timeout"),
     ],
@@ -377,6 +380,7 @@ async def test_image_financial_validation_correction(
     api: tuple[httpx.AsyncClient, str],
     sessions: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     failure: str | None,
     second_outcome: str | None,
 ) -> None:
@@ -395,6 +399,24 @@ async def test_image_financial_validation_correction(
     elif failure == "total":
         invalid = image_extraction(total_amount="15.01")
         reason = "expense_total_mismatch"
+    elif failure == "standalone":
+        invalid = image_extraction(
+            total_amount="19.96",
+            receipt_discount=None,
+            discount_basis=None,
+            items=[
+                *valid.items,
+                ExtractedExpenseItem(
+                    name="знижка на чек", amount="-0.03", unit=None, quantity=None
+                ),
+            ],
+        )
+        reason = "expense_total_mismatch"
+    elif failure == "ai_total":
+        invalid = image_extraction(
+            clarification_reason=ClarificationReason.TOTAL_MISMATCH
+        )
+        reason = "expense_total_mismatch"
 
     store = AsyncMock(wraps=expense_service.create_expense)
     monkeypatch.setattr(expense_service, "create_expense", store)
@@ -412,15 +434,38 @@ async def test_image_financial_validation_correction(
         inputs.append(input_data)
         if len(inputs) == 1:
             assert "reason=" not in instructions
+            assert '"молоко 2,5% 900 мл"' in instructions
+            assert 'use quantity "2"' in instructions
+            assert 'use quantity "0.350"' in instructions
             return invalid
         assert len(inputs) == 2
         assert inputs[0] == input_data
         assert f"reason={reason}" in instructions
-        assert "0,867 кг" not in instructions and "15.01" not in instructions
+        assert "0,867 кг" not in instructions
+        assert "The image is the sole source of financial data" in instructions
+        assert "Never change a price" in instructions
         if failure == "quantity":
             assert "items[].quantity:value_error" in instructions
-        else:
+        elif failure == "total":
             assert "stage=reconciliation" in instructions
+            assert "recognized_total=15.01" in instructions
+            assert (
+                "calculated_total=15.00, delta_calculated_minus_recognized=-0.01"
+                in instructions
+            )
+        elif failure == "standalone":
+            assert "recognized_total=19.96" in instructions
+            assert (
+                "calculated_total=20.00, delta_calculated_minus_recognized=0.04"
+                in instructions
+            )
+            assert (
+                "calculated_total=19.97, delta_calculated_minus_recognized=0.01"
+                in instructions
+            )
+        elif failure == "ai_total":
+            assert "stage=ai" in instructions
+            assert "recognized_total=" not in instructions
         if second_outcome == "timeout":
             await asyncio.Event().wait()
         return invalid if second_outcome == "invalid" else valid
@@ -448,6 +493,8 @@ async def test_image_financial_validation_correction(
             select(func.count(Expense.id)).where(Expense.user_id == user_id)
         )
     assert count == int(success)
+    for private in ("15.01", "19.96", "calculated_total", "recognized_total"):
+        assert private not in caplog.text
 
 
 @pytest.mark.asyncio
