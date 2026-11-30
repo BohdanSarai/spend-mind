@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.7-pg17-trixie
+        env:
+          POSTGRES_USER: test_admin
+          POSTGRES_DB: expense_check
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U test_admin -d expense_check"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.6"
+          python-version: "3.13"
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Check lint and formatting
+        run: |
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+
+      - name: Apply and check migrations
+        working-directory: ${{ runner.temp }}
+        env:
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: ${{ job.services.postgres.ports['5432'] }}
+          POSTGRES_USER: test_admin
+          POSTGRES_PASSWORD: unused
+          POSTGRES_DB: expense_check
+        run: |
+          uv run --locked --project "$GITHUB_WORKSPACE" python -m alembic -c "$GITHUB_WORKSPACE/alembic.ini" upgrade head
+          uv run --locked --project "$GITHUB_WORKSPACE" python -m alembic -c "$GITHUB_WORKSPACE/alembic.ini" check
+
+      - name: Provision PostgreSQL test databases and roles
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_CONTAINER" psql -U test_admin -d postgres -v ON_ERROR_STOP=1 \
+            -c 'CREATE ROLE expense_check LOGIN' \
+            -c 'CREATE ROLE category_check LOGIN' \
+            -c 'CREATE ROLE registration_check LOGIN' \
+            -c 'CREATE DATABASE category_check TEMPLATE expense_check' \
+            -c 'CREATE DATABASE registration_check TEMPLATE expense_check'
+
+          for database in expense_check category_check registration_check; do
+            docker exec "$POSTGRES_CONTAINER" psql -U test_admin -d "$database" -v ON_ERROR_STOP=1 \
+              -c "GRANT ALL ON ALL TABLES IN SCHEMA public TO $database" \
+              -c "GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO $database"
+          done
+
+      - name: Run the full test suite
+        working-directory: ${{ runner.temp }}
+        env:
+          SPEND_MIND_EXPENSE_TEST_PORT: ${{ job.services.postgres.ports['5432'] }}
+          SPEND_MIND_CATEGORY_TEST_PORT: ${{ job.services.postgres.ports['5432'] }}
+          SPEND_MIND_REGISTRATION_TEST_PORT: ${{ job.services.postgres.ports['5432'] }}
+        run: |
+          uv run --locked --project "$GITHUB_WORKSPACE" python -m pytest \
+            -p no:cacheprovider -c "$GITHUB_WORKSPACE/pyproject.toml" "$GITHUB_WORKSPACE/tests" \
+            --junitxml="$RUNNER_TEMP/pytest.xml"
+
+          uv run --locked --project "$GITHUB_WORKSPACE" python - "$RUNNER_TEMP/pytest.xml" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+
+          report = ElementTree.parse(sys.argv[1])
+          skipped = report.findall(".//testcase/skipped")
+          if skipped:
+              raise SystemExit(f"CI requires zero skipped tests; found {len(skipped)}.")
+          PY
