@@ -25,6 +25,7 @@ from spend_mind.schemas.expense_extraction import (
     ExpenseClarification,
     ExpenseRecognized,
 )
+from spend_mind.schemas.text_message import TextExpenseResult
 
 TOKEN = "123456:fake-telegram-token"
 CLARIFICATION = {
@@ -176,8 +177,10 @@ async def test_clarification_prompts_for_full_input_without_expense_buttons(
     answer = AsyncMock()
     monkeypatch.setattr(Message, "answer", answer)
     backend = Mock(
-        recognize_text=AsyncMock(
-            return_value=ExpenseClarification.model_validate(CLARIFICATION)
+        process_text=AsyncMock(
+            return_value=TextExpenseResult(
+                result=ExpenseClarification.model_validate(CLARIFICATION)
+            )
         )
     )
     async with Bot(token=TOKEN) as bot:
@@ -190,12 +193,75 @@ async def test_clarification_prompts_for_full_input_without_expense_buttons(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response",
+    [
+        {
+            "intent": "analytics",
+            "result": {"outcome": "answered", "answer": "Витрати 50 грн"},
+        },
+        {
+            "intent": "analytics",
+            "result": {"outcome": "clarification_required", "answer": "Який період?"},
+        },
+        {"intent": "unknown", "answer": "Запишіть витрату або запитайте про витрати"},
+    ],
+)
+async def test_plain_text_uses_backend_intent(
+    monkeypatch: pytest.MonkeyPatch, response: dict
+) -> None:
+    answer = AsyncMock()
+    monkeypatch.setattr(Message, "answer", answer)
+    original = "  Скільки я витратив?  "
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/internal/expenses/process-text"
+        assert request.headers["X-Telegram-User-Id"] == "123"
+        assert request.headers["X-Expense-Display-Timezone"] == "Europe/Kyiv"
+        assert request.extensions["timeout"]["read"] == 93
+        assert json.loads(request.content) == {"text": original}
+        return httpx.Response(200, json=response)
+
+    async with (
+        Bot(token=TOKEN) as bot,
+        httpx.AsyncClient(
+            base_url="http://test", transport=httpx.MockTransport(handle)
+        ) as client,
+    ):
+        await dispatcher().feed_update(
+            bot,
+            update(123, text=original),
+            backend=BackendClient(
+                client, SecretStr("fake"), text_processing_timeout_seconds=93
+            ),
+            active_users=set(),
+        )
+    assert answer.await_count == 1
+    expected = (
+        response["answer"]
+        if response["intent"] == "unknown"
+        else response["result"]["answer"]
+    )
+    answer.assert_awaited_once_with(expected, parse_mode=None)
+
+
+def test_preview_formats_quantity_default_unit_and_money() -> None:
+    expense = recognized().expense
+    item = expense.items[0].model_copy(
+        update={"quantity": expense.items[0].quantity * 8, "unit": None}
+    )
+    result = expense_preview(expense.model_copy(update={"items": [item]}))
+    assert "• Кава — 10 шт. | 12,50 UAH" in result[0]
+    assert "Разом: 12,50 UAH" in result[0]
+
+
+@pytest.mark.asyncio
 async def test_commands_and_group_messages_cannot_trigger_recognition(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     answer = AsyncMock()
     monkeypatch.setattr(Message, "answer", answer)
-    backend = Mock(recognize_text=AsyncMock(), recognize_image=AsyncMock())
+    backend = Mock(process_text=AsyncMock(), recognize_image=AsyncMock())
     router = dispatcher()
     async with Bot(token=TOKEN) as bot:
         for incoming in (
@@ -205,7 +271,7 @@ async def test_commands_and_group_messages_cannot_trigger_recognition(
             update(123, "group", text="Кава 10 грн"),
         ):
             await router.feed_update(bot, incoming, backend=backend, active_users=set())
-    backend.recognize_text.assert_not_awaited()
+    backend.process_text.assert_not_awaited()
     backend.recognize_image.assert_not_awaited()
     backend.ask_expenses.assert_not_called()
     answer.assert_not_awaited()
@@ -260,7 +326,7 @@ async def test_ask_rejects_invalid_question_locally(
 ) -> None:
     answer = AsyncMock()
     monkeypatch.setattr(Message, "answer", answer)
-    backend = Mock(ask_expenses=AsyncMock(), recognize_text=AsyncMock())
+    backend = Mock(ask_expenses=AsyncMock(), process_text=AsyncMock())
     async with Bot(token=TOKEN) as bot:
         await dispatcher().feed_update(
             bot,
@@ -269,7 +335,7 @@ async def test_ask_rejects_invalid_question_locally(
             active_users=set(),
         )
     backend.ask_expenses.assert_not_awaited()
-    backend.recognize_text.assert_not_awaited()
+    backend.process_text.assert_not_awaited()
     assert answer.await_count == 1
     assert hint in answer.await_args.args[0]
 
@@ -337,7 +403,7 @@ async def test_ask_shares_claim_with_expense_recognition(
             await asyncio.wait_for(release.wait(), timeout=2)
         return ExpenseAnalyticsAnswer(outcome="answered", answer="Готово")
 
-    backend = Mock(ask_expenses=AsyncMock(side_effect=ask), recognize_text=AsyncMock())
+    backend = Mock(ask_expenses=AsyncMock(side_effect=ask), process_text=AsyncMock())
     active_users: set[int] = set()
     router = dispatcher()
     async with Bot(token=TOKEN) as bot, asyncio.TaskGroup() as tasks:
@@ -359,7 +425,7 @@ async def test_ask_shares_claim_with_expense_recognition(
         release.set()
     assert not active_users
     assert backend.ask_expenses.await_count == 2
-    backend.recognize_text.assert_not_awaited()
+    backend.process_text.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -371,13 +437,13 @@ async def test_expense_updates_for_other_users_continue_while_one_user_is_busy(
     answer = AsyncMock()
     monkeypatch.setattr(Message, "answer", answer)
 
-    async def recognize(user_id: int, text: str) -> ExpenseRecognized:
+    async def recognize(user_id: int, text: str) -> TextExpenseResult:
         if user_id == 123:
             entered.set()
             await release.wait()
-        return recognized()
+        return TextExpenseResult(result=recognized())
 
-    backend = Mock(recognize_text=AsyncMock(side_effect=recognize))
+    backend = Mock(process_text=AsyncMock(side_effect=recognize))
     router = dispatcher()
     active_users: set[int] = set()
     async with Bot(token=TOKEN) as bot, asyncio.TaskGroup() as tasks:
@@ -397,7 +463,7 @@ async def test_expense_updates_for_other_users_continue_while_one_user_is_busy(
         assert active_users == {123}
         release.set()
     assert not active_users
-    assert [call.args for call in backend.recognize_text.await_args_list] == [
+    assert [call.args for call in backend.process_text.await_args_list] == [
         (123, "Перша"),
         (456, "Інший користувач"),
     ]
@@ -450,7 +516,7 @@ async def test_photo_download_is_bounded_in_memory(
     else:
         backend.recognize_image.assert_awaited_once_with(123, photo_bytes)
         assert "01.12.2026 00:30" in answer.await_args.args[0]
-        assert "1.25 кг" in answer.await_args.args[0]
+        assert "1,25 кг | 12,50 UAH" in answer.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -527,7 +593,7 @@ async def test_long_preview_keeps_telegram_limits_and_only_last_message_has_butt
         result.expense.items[0].model_copy(update={"name": "🍎" * 2200})
     ]
     parts = expense_preview(result.expense)
-    assert len(parts) > 1 and "Разом: 12.50 UAH" in parts[-1]
+    assert len(parts) > 1 and "Разом: 12,50 UAH" in parts[-1]
     assert all(
         len(part.encode("utf-16-le")) // 2 <= TELEGRAM_TEXT_LIMIT for part in parts
     )

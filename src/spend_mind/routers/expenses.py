@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Annotated, Literal
 
@@ -44,11 +45,13 @@ from spend_mind.schemas.expense_extraction import (
     ExpenseRecognitionRequest,
     ExpenseRecognized,
 )
+from spend_mind.schemas.text_message import TextMessageResult
 from spend_mind.services import (
     expense,
     expense_analytics,
     expense_analytics_chat,
     expense_recognition,
+    text_message,
 )
 
 router = APIRouter(prefix="/internal/expenses")
@@ -209,6 +212,38 @@ async def ask_expenses(
         raise HTTPException(
             status_code=504, detail="expense_analytics_timeout"
         ) from None
+    except OpenAIRequestFailed as exc:
+        raise HTTPException(
+            status_code=recognition_error_status(exc), detail=exc.kind.value
+        ) from exc
+
+
+@recognition_router.post("/process-text", dependencies=CRUD_ERRORS)
+async def process_expense_text(
+    payload: ExpenseRecognitionRequest,
+    request: Request,
+    actor: Actor,
+    session: Session,
+    x_expense_display_timezone: Annotated[
+        Literal["Europe/Kyiv"] | None, Header()
+    ] = None,
+) -> TextMessageResult:
+    client = request.app.state.openai_responses
+    if client is None:
+        raise HTTPException(status_code=503, detail="openai_not_configured")
+    try:
+        async with asyncio.timeout(
+            request.app.state.settings.text_processing_timeout_seconds
+        ):
+            return await text_message.process_text_message(
+                session,
+                actor,
+                client,
+                payload.text,
+                display_kyiv=x_expense_display_timezone is not None,
+            )
+    except (TimeoutError, expense_analytics_chat.AnalyticsChatTimeout):
+        raise HTTPException(status_code=504, detail="text_processing_timeout") from None
     except OpenAIRequestFailed as exc:
         raise HTTPException(
             status_code=recognition_error_status(exc), detail=exc.kind.value

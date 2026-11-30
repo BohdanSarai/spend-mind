@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     openai_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     openai_total_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     openai_max_retries: int = Field(default=2, ge=0)
+    text_processing_timeout_seconds: float = Field(
+        default=75, gt=0, allow_inf_nan=False
+    )
 
     @property
     def database_url(self) -> URL:

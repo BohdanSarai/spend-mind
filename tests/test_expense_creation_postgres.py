@@ -25,6 +25,7 @@ from spend_mind.repositories import expense as expense_repository
 from spend_mind.repositories import expense_item as item_repository
 from spend_mind.routers import image_upload
 from spend_mind.schemas.expense import ExpenseItemCreate
+from spend_mind.schemas.expense_analytics_chat import ExpenseAnalyticsAnswer
 from spend_mind.schemas.expense_extraction import (
     ClarificationReason,
     ExpenseClarification,
@@ -33,13 +34,15 @@ from spend_mind.schemas.expense_extraction import (
     ExtractedExpenseItem,
     ExtractedImageExpense,
 )
+from spend_mind.schemas.text_message import TextIntent
 from spend_mind.services import expense as expense_service
-from spend_mind.services import expense_recognition
+from spend_mind.services import expense_recognition, text_message
 from spend_mind.services.user_registration import register_user
 
 ENDPOINT = "/internal/expenses"
 RECOGNITION = f"{ENDPOINT}/recognize-text"
 IMAGE_RECOGNITION = f"{ENDPOINT}/recognize-image"
+PROCESS_TEXT = f"{ENDPOINT}/process-text"
 
 
 @pytest_asyncio.fixture
@@ -162,6 +165,112 @@ def image_bytes() -> bytes:
     with Image.new("RGB", (8, 8)) as image:
         image.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "intent", "outcome"),
+    [
+        ("  Купив молоко  ", "expense", "clarification_required"),
+        ("  Скільки витратив?  ", "analytics", "answered"),
+        ("x" * 2001, "analytics", "clarification_required"),
+        ("Видали витрату за каву", "unknown", None),
+        ("Зміни суму витрати за каву", "unknown", None),
+        ("Кава 50 грн. Скільки витратив за місяць?", "unknown", None),
+    ],
+)
+async def test_process_text_routes_original_message(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    intent: str,
+    outcome: str | None,
+) -> None:
+    client, token = api
+    owner, _, _ = await add_user(sessions, token)
+    classifier = AsyncMock(return_value=TextIntent.model_validate({"intent": intent}))
+    adapter = Mock(create_structured_response=classifier)
+    monkeypatch.setattr(app.state, "openai_responses", adapter, raising=False)
+    recognize = AsyncMock(
+        return_value=ExpenseClarification(
+            reason=ClarificationReason.MISSING_AMOUNT, question="Уточніть суму."
+        )
+    )
+    ask = AsyncMock(
+        return_value=ExpenseAnalyticsAnswer(outcome="answered", answer="50 грн")
+    )
+    monkeypatch.setattr(expense_recognition, "recognize_text", recognize)
+    monkeypatch.setattr(
+        text_message.expense_analytics_chat, "ask_expense_analytics", ask
+    )
+    response = await client.post(
+        PROCESS_TEXT,
+        headers=owner | {"X-Expense-Display-Timezone": "Europe/Kyiv"},
+        json={"text": message},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["intent"] == intent
+    classifier.assert_awaited_once_with(
+        message, instructions=text_message.INSTRUCTIONS, schema=TextIntent
+    )
+    if intent == "expense":
+        recognize.assert_awaited_once()
+        session, actor, passed_adapter, passed_text = recognize.await_args.args
+        assert not session.in_transaction()
+        assert (actor, passed_adapter, passed_text) == (
+            int(owner["X-Telegram-User-Id"]),
+            adapter,
+            message,
+        )
+        assert recognize.await_args.kwargs == {"display_kyiv": True}
+    else:
+        recognize.assert_not_awaited()
+    if outcome == "answered":
+        ask.assert_awaited_once()
+        assert ask.await_args.args[-1] == message
+    else:
+        ask.assert_not_awaited()
+    if outcome is None:
+        assert data["answer"]
+    else:
+        assert data["result"]["outcome"] == outcome
+
+
+@pytest.mark.asyncio
+async def test_process_text_checks_access_before_ai_and_enforces_deadline(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, token = api
+    owner, _, _ = await add_user(sessions, token)
+    classifier = AsyncMock(return_value=TextIntent(intent="expense"))
+    monkeypatch.setattr(
+        app.state,
+        "openai_responses",
+        Mock(create_structured_response=classifier),
+        raising=False,
+    )
+    payload = {"text": "Кава 50 грн"}
+    assert (await client.post(PROCESS_TEXT, json=payload)).status_code == 401
+    missing = owner | {"X-Telegram-User-Id": str(randbits(62) + 1)}
+    assert (
+        await client.post(PROCESS_TEXT, headers=missing, json=payload)
+    ).status_code == 404
+    classifier.assert_not_awaited()
+
+    async def stalled(session: AsyncSession, *args: object, **kwargs: object) -> None:
+        assert not session.in_transaction()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(expense_recognition, "recognize_text", stalled)
+    monkeypatch.setattr(app.state.settings, "text_processing_timeout_seconds", 0.15)
+    response = await client.post(PROCESS_TEXT, headers=owner, json=payload)
+    assert response.status_code == 504
+    assert response.json() == {"detail": "text_processing_timeout"}
+    classifier.assert_awaited_once()
 
 
 def image_extraction(**overrides: object) -> ExtractedImageExpense:

@@ -28,6 +28,7 @@ from spend_mind.schemas.expense_extraction import (
     ExpenseClarification,
     ExpenseRecognized,
 )
+from spend_mind.schemas.text_message import TextAnalyticsResult, TextExpenseResult
 
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 MAX_TEXT_LENGTH = 4000
@@ -94,7 +95,7 @@ async def send_recognition_error(message: Message, error: ExpenseRequestFailed) 
         await message.answer(ERROR_REPLIES[error.kind])
 
 
-async def recognize_text_message(
+async def process_text_message(
     message: Message, backend: BackendClient, active_users: set[int]
 ) -> None:
     sender, text = message.from_user, message.text
@@ -108,11 +109,20 @@ async def recognize_text_message(
             await message.answer(BUSY_REPLY)
             return
         try:
-            result = await backend.recognize_text(sender.id, text)
+            result = await backend.process_text(sender.id, text)
         except ExpenseRequestFailed as exc:
             await send_recognition_error(message, exc)
             return
-        await send_recognition(message, result)
+        if isinstance(result, TextExpenseResult):
+            await send_recognition(message, result.result)
+            return
+        reply = (
+            result.result.answer
+            if isinstance(result, TextAnalyticsResult)
+            else result.answer
+        )
+        for part in split_message(reply):
+            await message.answer(part, parse_mode=None)
 
 
 async def recognize_photo_message(
@@ -243,7 +253,7 @@ def create_expense_router() -> Router:
     router.message.filter(F.chat.type == ChatType.PRIVATE, F.from_user)
     router.message.register(ask_expenses, Command("ask"))
     router.message.register(recognize_photo_message, F.photo)
-    router.message.register(recognize_text_message, F.text)
+    router.message.register(process_text_message, F.text)
     router.callback_query.register(
         transition_callback, F.data.startswith(EXPENSE_CALLBACK_PREFIX)
     )

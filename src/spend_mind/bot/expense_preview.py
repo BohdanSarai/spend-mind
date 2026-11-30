@@ -9,7 +9,11 @@ EXPENSE_CALLBACK_PREFIX = "expense:"
 
 
 def decimal_text(value: Decimal) -> str:
-    return format(value.normalize(), "f")
+    return format(value.normalize(), "f").replace(".", ",")
+
+
+def money_text(value: Decimal) -> str:
+    return f"{value:.2f}".replace(".", ",")
 
 
 def split_message(text: str) -> list[str]:
@@ -41,11 +45,11 @@ def expense_preview(expense: ExpenseResponse) -> list[str]:
         "",
     ]
     for item in expense.items:
-        unit = f" {item.unit}" if item.unit else ""
+        unit = item.unit or "шт."
         lines.append(
-            f"• {item.name} — {decimal_text(item.quantity)}{unit}, {item.amount:.2f} {expense.currency}"
+            f"• {item.name} — {decimal_text(item.quantity)} {unit} | {money_text(item.amount)} {expense.currency}"
         )
-    lines += ["", f"Разом: {expense.total_amount:.2f} {expense.currency}"]
+    lines += ["", f"Разом: {money_text(expense.total_amount)} {expense.currency}"]
     return split_message("\n".join(lines))
 
 

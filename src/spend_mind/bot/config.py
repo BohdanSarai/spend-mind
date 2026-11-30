@@ -12,6 +12,9 @@ class BotSettings(BaseSettings):
     bot_backend_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8000")
     bot_backend_timeout_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
     bot_ai_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
+    bot_text_processing_timeout_seconds: float = Field(
+        default=90, gt=0, allow_inf_nan=False
+    )
 
     @field_validator("telegram_bot_token", "internal_api_token")
     @classmethod

@@ -3,7 +3,7 @@ from enum import StrEnum
 from typing import Literal
 
 import httpx
-from pydantic import SecretStr
+from pydantic import SecretStr, TypeAdapter
 
 from spend_mind.schemas.expense import ExpenseTransitionResponse
 from spend_mind.schemas.expense_analytics_chat import (
@@ -14,6 +14,7 @@ from spend_mind.schemas.expense_extraction import (
     ExpenseClarification,
     ExpenseRecognized,
 )
+from spend_mind.schemas.text_message import TextMessageResult
 from spend_mind.schemas.user import UserRegistrationRequest, UserResponse
 
 
@@ -41,6 +42,7 @@ class ExpenseRequestFailed(Exception):
 
 
 ExpenseAction = Literal["confirm", "reject"]
+TEXT_MESSAGE_RESULT = TypeAdapter(TextMessageResult)
 
 
 def expense_response_error(
@@ -79,10 +81,12 @@ class BackendClient:
         client: httpx.AsyncClient,
         internal_api_token: SecretStr,
         ai_timeout_seconds: float = 60,
+        text_processing_timeout_seconds: float = 90,
     ) -> None:
         self._client = client
         self._internal_api_token = internal_api_token
         self._ai_timeout_seconds = ai_timeout_seconds
+        self._text_processing_timeout_seconds = text_processing_timeout_seconds
 
     def _headers(self, telegram_user_id: int) -> dict[str, str]:
         return {
@@ -111,6 +115,30 @@ class BackendClient:
         self, telegram_user_id: int, text: str
     ) -> ExpenseRecognized | ExpenseClarification:
         return await self._recognize("text", telegram_user_id, message_text=text)
+
+    async def process_text(self, telegram_user_id: int, text: str) -> TextMessageResult:
+        timeout = self._text_processing_timeout_seconds
+        try:
+            async with asyncio.timeout(timeout):
+                response = await self._client.post(
+                    "/internal/expenses/process-text",
+                    headers=self._headers(telegram_user_id)
+                    | {"X-Expense-Display-Timezone": "Europe/Kyiv"},
+                    json={"text": text},
+                    timeout=timeout,
+                )
+            if response.status_code == 200:
+                return TEXT_MESSAGE_RESULT.validate_json(response.content)
+            kind = (
+                ExpenseRequestError.TIMEOUT
+                if response.status_code == 504
+                else expense_response_error(response, recognition=True)
+            )
+        except (TimeoutError, httpx.TimeoutException):
+            kind = ExpenseRequestError.TIMEOUT
+        except (httpx.HTTPError, ValueError):
+            kind = ExpenseRequestError.UNAVAILABLE
+        raise ExpenseRequestFailed(kind)
 
     async def ask_expenses(
         self, telegram_user_id: int, question: ExpenseAnalyticsQuestion

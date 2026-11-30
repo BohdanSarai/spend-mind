@@ -21,12 +21,18 @@ async def run_bot(settings: BotSettings) -> None:
         await dispatcher.start_polling(
             bot,
             backend=BackendClient(
-                client, settings.internal_api_token, settings.bot_ai_timeout_seconds
+                client,
+                settings.internal_api_token,
+                ai_timeout_seconds=settings.bot_ai_timeout_seconds,
+                text_processing_timeout_seconds=settings.bot_text_processing_timeout_seconds,
             ),
             active_users=set(),
             allowed_updates=dispatcher.resolve_used_update_types(),
             close_bot_session=False,
             handle_as_tasks=True,
             tasks_concurrency_limit=16,
-            tasks_shutdown_timeout=settings.bot_ai_timeout_seconds,
+            tasks_shutdown_timeout=max(
+                settings.bot_ai_timeout_seconds,
+                settings.bot_text_processing_timeout_seconds,
+            ),
         )

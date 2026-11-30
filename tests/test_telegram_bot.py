@@ -36,16 +36,20 @@ def test_bot_has_separate_timeout_for_future_ai_calls(
         "BOT_BACKEND_URL",
         "BOT_BACKEND_TIMEOUT_SECONDS",
         "BOT_AI_TIMEOUT_SECONDS",
+        "BOT_TEXT_PROCESSING_TIMEOUT_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
     defaults = settings()
     assert defaults.bot_backend_timeout_seconds == 5
     assert defaults.bot_ai_timeout_seconds == 60
+    assert defaults.bot_text_processing_timeout_seconds == 90
     monkeypatch.setenv("BOT_BACKEND_TIMEOUT_SECONDS", "3")
     monkeypatch.setenv("BOT_AI_TIMEOUT_SECONDS", "90")
+    monkeypatch.setenv("BOT_TEXT_PROCESSING_TIMEOUT_SECONDS", "105")
     configured = settings()
     assert configured.bot_backend_timeout_seconds == 3
     assert configured.bot_ai_timeout_seconds == 90
+    assert configured.bot_text_processing_timeout_seconds == 105
     assert BOT_TOKEN not in repr(configured)
     assert INTERNAL_TOKEN not in repr(configured)
 
@@ -215,16 +219,18 @@ async def test_process_closes_both_sessions_without_deleting_webhook(
     monkeypatch.setattr(bot_main.httpx, "AsyncClient", Mock(return_value=client))
     monkeypatch.setattr(bot_main, "Bot", Mock(return_value=bot))
     monkeypatch.setattr(bot_main, "Dispatcher", Mock(return_value=dispatcher))
+    config = settings(bot_ai_timeout_seconds=65, bot_text_processing_timeout_seconds=95)
     if error is None:
-        await bot_main.run_bot(settings())
+        await bot_main.run_bot(config)
     else:
         with pytest.raises(error):
-            await bot_main.run_bot(settings())
+            await bot_main.run_bot(config)
     polling.assert_awaited_once()
     assert polling.await_args.kwargs["allowed_updates"] == ["message"]
     assert polling.await_args.kwargs["close_bot_session"] is False
     assert polling.await_args.kwargs["handle_as_tasks"] is True
     assert polling.await_args.kwargs["tasks_concurrency_limit"] > 1
+    assert polling.await_args.kwargs["tasks_shutdown_timeout"] == 95
     assert polling.await_args.kwargs["active_users"] == set()
     assert isinstance(polling.await_args.kwargs["backend"], BackendClient)
     bot.delete_webhook.assert_not_called()
