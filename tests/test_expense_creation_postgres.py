@@ -165,6 +165,11 @@ def image_bytes() -> bytes:
 
 
 def image_extraction(**overrides: object) -> ExtractedImageExpense:
+    if isinstance(items := overrides.get("items"), list):
+        overrides["items"] = [
+            item.model_dump() if isinstance(item, ExtractedExpenseItem) else item
+            for item in items
+        ]
     return ExtractedImageExpense.model_validate(
         extraction(
             language="en",
@@ -188,6 +193,63 @@ def image_extraction(**overrides: object) -> ExtractedImageExpense:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "item_discount", "item_basis", "receipt", "expected"),
+    [
+        ("10.00", None, None, True, ["9.99", "19.98"]),
+        ("9.99", None, None, True, ["9.99", "19.98"]),
+        ("10.00", "0.03", "before_discount", False, ["9.97", "20.00"]),
+        ("9.97", "0.03", "after_discount", False, ["9.97", "20.00"]),
+        ("10.00", "0.02", "before_discount", True, ["9.97", "19.98"]),
+    ],
+)
+async def test_image_discount_scope(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+    item_discount: str | None,
+    item_basis: str | None,
+    receipt: bool,
+    expected: list[str],
+) -> None:
+    client, token = api
+    owner, _, _ = await add_user(sessions, token)
+    second = "19.98" if first == "9.99" else "20.00"
+    items = [
+        {
+            "name": "Coffee",
+            "amount": first,
+            "quantity": "1",
+            "unit": None,
+            "item_discount": item_discount,
+            "discount_basis": item_basis,
+        },
+        {"name": "Scone", "amount": second, "quantity": "1", "unit": None},
+    ]
+    if receipt:
+        items.append(
+            {"name": "Знижка на чек", "amount": "-0.03", "quantity": None, "unit": None}
+        )
+    total = str(sum(map(Decimal, expected)))
+    candidate = image_extraction(
+        items=items, total_amount=total, receipt_discount=None, discount_basis=None
+    )
+    adapter = Mock(create_structured_response=AsyncMock(return_value=candidate))
+    monkeypatch.setattr(app.state, "openai_responses", adapter, raising=False)
+    response = await client.post(
+        IMAGE_RECOGNITION,
+        headers=owner,
+        files={"image": ("receipt.png", image_bytes())},
+    )
+    assert response.status_code == 201, response.text
+    expense = response.json()["expense"]
+    assert expense["total_amount"] == total
+    assert [item["name"] for item in expense["items"]] == ["Coffee", "Scone"]
+    assert [item["amount"] for item in expense["items"]] == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("basis", ["before_discount", "after_discount"])
 async def test_image_recognition_persists_owner_and_applies_discount_once(
     api: tuple[httpx.AsyncClient, str],
@@ -206,11 +268,11 @@ async def test_image_recognition_persists_owner_and_applies_discount_once(
     original = expense_recognition.recognize_image
 
     async def observe_session(
-        session: AsyncSession, *args: object
+        session: AsyncSession, *args: object, **kwargs: bool
     ) -> ExpenseRecognized | ExpenseClarification:
         nonlocal active_session
         active_session = session
-        return await original(session, *args)
+        return await original(session, *args, **kwargs)
 
     async def extract(
         inputs: list[dict], *, instructions: str, schema: type[ExtractedImageExpense]
@@ -228,6 +290,9 @@ async def test_image_recognition_persists_owner_and_applies_discount_once(
     monkeypatch.setattr(expense_recognition, "recognize_image", observe_session)
     adapter = Mock(create_structured_response=AsyncMock(side_effect=extract))
     monkeypatch.setattr(app.state, "openai_responses", adapter, raising=False)
+    display_kyiv = basis == "after_discount"
+    if display_kyiv:
+        owner = owner | {"X-Expense-Display-Timezone": "Europe/Kyiv"}
     response = await client.post(
         IMAGE_RECOGNITION,
         headers=owner,
@@ -236,12 +301,55 @@ async def test_image_recognition_persists_owner_and_applies_discount_once(
     assert response.status_code == 201, response.text
     record = response.json()["expense"]
     assert record["status"] == "pending" and record["source"] == "image"
-    assert record["expense_date"] == "2026-11-28T10:30:00Z"
+    assert record["expense_date"] == (
+        "2026-11-28T12:30:00+02:00" if display_kyiv else "2026-11-28T10:30:00Z"
+    )
     assert record["total_amount"] == "15.00"
     assert [item["amount"] for item in record["items"]] == ["7.50", "7.50"]
     async with sessions() as session:
         saved = await session.get(Expense, record["id"])
         assert saved is not None and saved.user_id == user_id
+        assert saved.expense_date == datetime(2026, 11, 28, 10, 30, tzinfo=UTC)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("calendar_date", "timestamp", "utc_hour"),
+    [
+        ("2026-07-01", "2026-07-01T12:30:00+03:00", 9),
+        ("2026-12-01", "2026-12-01T12:30:00+02:00", 10),
+    ],
+)
+async def test_text_recognition_can_return_kyiv_time_without_changing_stored_instant(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    calendar_date: str,
+    timestamp: str,
+    utc_hour: int,
+) -> None:
+    client, token = api
+    owner, _, _ = await add_user(sessions, token)
+    adapter = Mock(
+        create_structured_response=AsyncMock(
+            return_value=extraction(calendar_date=calendar_date, local_time="12:30")
+        )
+    )
+    monkeypatch.setattr(app.state, "openai_responses", adapter, raising=False)
+    response = await client.post(
+        RECOGNITION,
+        headers=owner | {"X-Expense-Display-Timezone": "Europe/Kyiv"},
+        json={"text": "Кава та булочки"},
+    )
+    assert response.status_code == 201, response.text
+    expense = response.json()["expense"]
+    assert expense["expense_date"] == timestamp
+    async with sessions() as session:
+        saved = await session.get(Expense, expense["id"])
+        assert saved is not None
+        assert saved.expense_date == datetime.fromisoformat(calendar_date).replace(
+            hour=utc_hour, minute=30, tzinfo=UTC
+        )
 
 
 @pytest.mark.asyncio
@@ -301,6 +409,62 @@ async def test_image_recognition_uses_existing_defaults_for_missing_fields(
         ({"items": []}, "missing_items", "item_validation", "-"),
         (
             {
+                "receipt_discount": None,
+                "discount_basis": None,
+                "items": [
+                    {
+                        "name": "Coffee",
+                        "quantity": "1",
+                        "unit": None,
+                        "amount": "15.03",
+                    },
+                    {
+                        "name": "Знижка",
+                        "quantity": None,
+                        "unit": None,
+                        "amount": "-0.03",
+                    },
+                ],
+            },
+            "ambiguous_financial_data",
+            "discount_scope",
+            "-",
+        ),
+        (
+            {
+                "items": [
+                    {
+                        "name": "Coffee",
+                        "quantity": "1",
+                        "unit": None,
+                        "amount": "20.00",
+                        "item_discount": "0.03",
+                    }
+                ],
+            },
+            "ambiguous_financial_data",
+            "item_discount_basis",
+            "-",
+        ),
+        (
+            {
+                "items": [
+                    {
+                        "name": "Coffee",
+                        "quantity": "1",
+                        "unit": None,
+                        "amount": "0.02",
+                        "item_discount": "0.03",
+                        "discount_basis": "before_discount",
+                    }
+                ],
+            },
+            "invalid_financial_data",
+            "item_discount_amount",
+            "-",
+        ),
+        (
+            {
                 "items": [
                     ExtractedExpenseItem(
                         name="Private item", quantity=None, unit=None, amount=None
@@ -312,6 +476,28 @@ async def test_image_recognition_uses_existing_defaults_for_missing_fields(
             "-",
         ),
         ({"discount_basis": None}, "ambiguous_financial_data", "discount_basis", "-"),
+        (
+            {
+                "receipt_discount": "0.04",
+                "items": [
+                    {
+                        "name": "Coffee",
+                        "quantity": "1",
+                        "unit": None,
+                        "amount": "15.03",
+                    },
+                    {
+                        "name": "Знижка на чек",
+                        "quantity": None,
+                        "unit": None,
+                        "amount": "-0.03",
+                    },
+                ],
+            },
+            "ambiguous_financial_data",
+            "discount_basis",
+            "-",
+        ),
         (
             {"receipt_discount": "5.005"},
             "invalid_financial_data",

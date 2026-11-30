@@ -227,13 +227,17 @@ async def recognize_text(
     request: Request,
     actor: Actor,
     session: Session,
+    x_expense_display_timezone: Annotated[
+        Literal["Europe/Kyiv"] | None, Header()
+    ] = None,
 ) -> ExpenseRecognized | JSONResponse:
     client = request.app.state.openai_responses
     if client is None:
         raise HTTPException(status_code=503, detail="openai_not_configured")
     try:
+        options = {"display_kyiv": True} if x_expense_display_timezone else {}
         result = await expense_recognition.recognize_text(
-            session, actor, client, payload.text
+            session, actor, client, payload.text, **options
         )
     except OpenAIRequestFailed as exc:
         raise HTTPException(
@@ -268,7 +272,12 @@ async def recognize_text(
     },
 )
 async def recognize_image(
-    request: Request, actor: Actor, session: Session
+    request: Request,
+    actor: Actor,
+    session: Session,
+    x_expense_display_timezone: Annotated[
+        Literal["Europe/Kyiv"] | None, Header()
+    ] = None,
 ) -> ExpenseRecognized | JSONResponse:
     clock = await expense_recognition.get_recognition_reference(session, actor)
     client = request.app.state.openai_responses
@@ -276,8 +285,9 @@ async def recognize_image(
         raise HTTPException(status_code=503, detail="openai_not_configured")
     image = await read_image_upload(request)
     try:
+        options = {"display_kyiv": True} if x_expense_display_timezone else {}
         result = await expense_recognition.recognize_image(
-            session, actor, client, image.content, image.media_type, clock
+            session, actor, client, image.content, image.media_type, clock, **options
         )
     except OpenAIRequestFailed as exc:
         raise HTTPException(

@@ -223,7 +223,9 @@ async def test_process_closes_both_sessions_without_deleting_webhook(
     polling.assert_awaited_once()
     assert polling.await_args.kwargs["allowed_updates"] == ["message"]
     assert polling.await_args.kwargs["close_bot_session"] is False
-    assert polling.await_args.kwargs["handle_as_tasks"] is False
+    assert polling.await_args.kwargs["handle_as_tasks"] is True
+    assert polling.await_args.kwargs["tasks_concurrency_limit"] > 1
+    assert polling.await_args.kwargs["active_users"] == set()
     assert isinstance(polling.await_args.kwargs["backend"], BackendClient)
     bot.delete_webhook.assert_not_called()
     bot.__aexit__.assert_awaited_once()

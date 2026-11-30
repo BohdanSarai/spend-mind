@@ -40,9 +40,18 @@ class ExtractedExpense(BaseModel):
     items: list[ExtractedExpenseItem]
 
 
+DiscountBasis = Literal["before_discount", "after_discount"]
+
+
+class ExtractedImageExpenseItem(ExtractedExpenseItem):
+    item_discount: str | None = None
+    discount_basis: DiscountBasis | None = None
+
+
 class ExtractedImageExpense(ExtractedExpense):
+    items: list[ExtractedImageExpenseItem]
     receipt_discount: str | None
-    discount_basis: Literal["before_discount", "after_discount"] | None
+    discount_basis: DiscountBasis | None
 
 
 class ExpenseRecognitionRequest(BaseModel):

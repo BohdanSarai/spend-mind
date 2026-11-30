@@ -1,6 +1,15 @@
+import asyncio
+from enum import StrEnum
+from typing import Literal
+
 import httpx
 from pydantic import SecretStr
 
+from spend_mind.schemas.expense import ExpenseTransitionResponse
+from spend_mind.schemas.expense_extraction import (
+    ExpenseClarification,
+    ExpenseRecognized,
+)
 from spend_mind.schemas.user import UserRegistrationRequest, UserResponse
 
 
@@ -9,12 +18,73 @@ class BackendRegistrationFailed(Exception):
         super().__init__("backend_registration_failed")
 
 
+class ExpenseRequestError(StrEnum):
+    TIMEOUT = "timeout"
+    UNAVAILABLE = "unavailable"
+    NOT_REGISTERED = "not_registered"
+    NOT_FOUND = "not_found"
+    CONFLICT = "conflict"
+    INVALID_INPUT = "invalid_input"
+    IMAGE_TOO_LARGE = "image_too_large"
+    INVALID_IMAGE = "invalid_image"
+    RATE_UNAVAILABLE = "rate_unavailable"
+
+
+class ExpenseRequestFailed(Exception):
+    def __init__(self, kind: ExpenseRequestError) -> None:
+        self.kind = kind
+        super().__init__(kind.value)
+
+
+ExpenseAction = Literal["confirm", "reject"]
+
+
+def expense_response_error(
+    response: httpx.Response, *, recognition: bool
+) -> ExpenseRequestError:
+    if response.status_code == 404:
+        return (
+            ExpenseRequestError.NOT_REGISTERED
+            if recognition
+            else ExpenseRequestError.NOT_FOUND
+        )
+    if response.status_code == 409:
+        return ExpenseRequestError.CONFLICT
+    if response.status_code == 413:
+        return ExpenseRequestError.IMAGE_TOO_LARGE
+    if response.status_code == 415:
+        return ExpenseRequestError.INVALID_IMAGE
+    if response.status_code in (422, 503):
+        try:
+            payload = response.json()
+            detail = payload.get("detail") if isinstance(payload, dict) else None
+        except ValueError:
+            detail = None
+        if detail in ("invalid_image", "invalid_image_multipart"):
+            return ExpenseRequestError.INVALID_IMAGE
+        if detail == "exchange_rate_unavailable":
+            return ExpenseRequestError.RATE_UNAVAILABLE
+        if response.status_code == 422:
+            return ExpenseRequestError.INVALID_INPUT
+    return ExpenseRequestError.UNAVAILABLE
+
+
 class BackendClient:
     def __init__(
-        self, client: httpx.AsyncClient, internal_api_token: SecretStr
+        self,
+        client: httpx.AsyncClient,
+        internal_api_token: SecretStr,
+        ai_timeout_seconds: float = 60,
     ) -> None:
         self._client = client
         self._internal_api_token = internal_api_token
+        self._ai_timeout_seconds = ai_timeout_seconds
+
+    def _headers(self, telegram_user_id: int) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._internal_api_token.get_secret_value()}",
+            "X-Telegram-User-Id": str(telegram_user_id),
+        }
 
     async def register_user(self, telegram_user_id: int) -> bool:
         """Return whether the backend created a new user profile."""
@@ -22,10 +92,7 @@ class BackendClient:
         try:
             response = await self._client.post(
                 "/internal/users/register",
-                headers={
-                    "Authorization": f"Bearer {self._internal_api_token.get_secret_value()}",
-                    "X-Telegram-User-Id": str(telegram_user_id),
-                },
+                headers=self._headers(telegram_user_id),
                 json=payload.model_dump(),
             )
             if response.status_code in (200, 201):
@@ -35,3 +102,69 @@ class BackendClient:
         except (httpx.HTTPError, ValueError):
             pass
         raise BackendRegistrationFailed
+
+    async def recognize_text(
+        self, telegram_user_id: int, text: str
+    ) -> ExpenseRecognized | ExpenseClarification:
+        return await self._recognize("text", telegram_user_id, message_text=text)
+
+    async def recognize_image(
+        self, telegram_user_id: int, image: bytes
+    ) -> ExpenseRecognized | ExpenseClarification:
+        return await self._recognize("image", telegram_user_id, image=image)
+
+    async def _recognize(
+        self,
+        source: Literal["text", "image"],
+        telegram_user_id: int,
+        *,
+        message_text: str | None = None,
+        image: bytes | None = None,
+    ) -> ExpenseRecognized | ExpenseClarification:
+        try:
+            async with asyncio.timeout(self._ai_timeout_seconds):
+                response = await self._client.post(
+                    f"/internal/expenses/recognize-{source}",
+                    headers=self._headers(telegram_user_id)
+                    | {"X-Expense-Display-Timezone": "Europe/Kyiv"},
+                    json={"text": message_text} if message_text is not None else None,
+                    files={"image": ("receipt.jpg", image, "application/octet-stream")}
+                    if image is not None
+                    else None,
+                    timeout=self._ai_timeout_seconds,
+                )
+            if response.status_code == 200:
+                return ExpenseClarification.model_validate_json(response.content)
+            if response.status_code == 201:
+                return ExpenseRecognized.model_validate_json(response.content)
+            kind = expense_response_error(response, recognition=True)
+        except (TimeoutError, httpx.TimeoutException):
+            kind = ExpenseRequestError.TIMEOUT
+        except (httpx.HTTPError, ValueError):
+            kind = ExpenseRequestError.UNAVAILABLE
+        raise ExpenseRequestFailed(kind)
+
+    async def transition_expense(
+        self,
+        telegram_user_id: int,
+        expense_id: int,
+        action: ExpenseAction,
+    ) -> ExpenseTransitionResponse:
+        try:
+            response = await self._client.post(
+                f"/internal/expenses/{expense_id}/{action}",
+                headers=self._headers(telegram_user_id),
+            )
+            if response.status_code == 200:
+                result = ExpenseTransitionResponse.model_validate_json(response.content)
+                expected = "confirmed" if action == "confirm" else "rejected"
+                if result.id == expense_id and result.status == expected:
+                    return result
+                kind = ExpenseRequestError.UNAVAILABLE
+            else:
+                kind = expense_response_error(response, recognition=False)
+        except httpx.TimeoutException:
+            kind = ExpenseRequestError.TIMEOUT
+        except (httpx.HTTPError, ValueError):
+            kind = ExpenseRequestError.UNAVAILABLE
+        raise ExpenseRequestFailed(kind)

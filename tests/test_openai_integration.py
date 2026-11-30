@@ -358,6 +358,9 @@ async def test_structured_image_request_passes_image_and_disables_storage(
         assert schema["strict"] is True
         assert "receipt_discount" in schema["schema"]["properties"]
         assert "discount_basis" in schema["schema"]["properties"]
+        item_schema = schema["schema"]["$defs"]["ExtractedImageExpenseItem"]
+        assert {"item_discount", "discount_basis"} <= item_schema["properties"].keys()
+        assert {"item_discount", "discount_basis"} <= set(item_schema["required"])
         return httpx2.Response(
             200, json={"id": "resp_test", "object": "response", "status": "incomplete"}
         )

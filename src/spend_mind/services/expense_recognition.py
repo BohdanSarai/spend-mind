@@ -1,7 +1,8 @@
 import logging
 import re
 from base64 import b64encode
-from datetime import date, datetime, time, timedelta
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
 from pydantic import TypeAdapter, ValidationError
@@ -14,13 +15,14 @@ from spend_mind.schemas.expense import (
     ExpenseCreate,
     ExpenseItemCreate,
     ExpenseResponse,
-    MoneyInput,
+    TotalInput,
 )
 from spend_mind.schemas.expense_extraction import (
     ClarificationReason,
     ExpenseClarification,
     ExpenseRecognized,
     ExtractedExpense,
+    ExtractedExpenseItem,
     ExtractedImageExpense,
 )
 from spend_mind.services import expense
@@ -65,17 +67,36 @@ visible Kyiv time. When quantity, currency, date or time is absent, return null
 for that field without requesting clarification solely for its absence. The
 backend supplies defaults. If a visible field is unreadable or ambiguous, use
 the appropriate clarification reason instead of relying on a default.
-For an explicit discount on the whole receipt, return its positive amount and
-discount_basis: before_discount if line totals exclude it, after_discount if
-line totals already include it. If the basis is unclear, request clarification.
-Keep both discount fields null when there is no separate receipt-level discount.
-Line-specific discounts are already part of the corresponding line totals.
+Discount lines are never items. All item amounts must be nonnegative. If a
+discount clearly belongs to one product, attach its positive magnitude as
+item_discount to that product only, and set its discount_basis to before_discount
+if its line amount excludes it or after_discount if its line amount includes it.
+Use null for both item fields when no item-specific discount is visible.
+For a separate discount on the whole receipt, put its positive magnitude in
+receipt_discount and set the receipt discount_basis independently. For example,
+a whole-receipt discount printed as -0.03 must be receipt_discount "0.03", with
+no separate discount item. Use after_discount if product line totals already
+include it, and before_discount if it still must be applied to those totals
+after any item-specific discounts. Never report the same discount at both scopes.
+Keep both receipt fields null when there is no receipt-level discount. If the
+scope or basis is unclear, request clarification. Use the final amount due as
+total_amount, including all printed discounts.
 Leave clarification_reason null when no clarification is required.
 """
 
 logger = logging.getLogger(__name__)
-DISCOUNT_INPUT = TypeAdapter(MoneyInput)
+DISCOUNT_INPUT = TypeAdapter(TotalInput)
 ITEMS_INPUT = TypeAdapter(list[ExpenseItemCreate])
+RECEIPT_DISCOUNT_LABELS = {
+    "знижка на чек",
+    "знижка на весь чек",
+    "загальна знижка",
+    "знижка на замовлення",
+    "receipt discount",
+    "total discount",
+    "order discount",
+}
+UNSCOPED_DISCOUNT_LABELS = {"знижка", "discount"}
 VALIDATION_FIELDS = {
     "merchant",
     "total_amount",
@@ -139,6 +160,8 @@ def clarification(
                 path = error["loc"]
                 if not path and stage == "discount_validation":
                     field = "receipt_discount"
+                elif not path and stage == "item_discount_validation":
+                    field = "items[].item_discount"
                 elif (
                     len(path) == 2
                     and isinstance(path[0], int)
@@ -187,29 +210,26 @@ async def resolve_expense_time(
     candidate: ExtractedExpense,
     instant: datetime,
     reference: datetime,
-) -> datetime | None:
+) -> tuple[datetime, datetime] | None:
     if (
         candidate.calendar_date is None
         and candidate.relative_days is None
         and candidate.local_time is None
     ):
-        return instant
+        return instant, reference
     try:
         local = get_local_expense_time(candidate, reference)
     except (OverflowError, ValueError):
         return None
     async with session.begin():
-        return await expense_repository.resolve_kyiv_local_time(session, local)
+        resolved = await expense_repository.resolve_kyiv_local_time(session, local)
+    return (resolved, local) if resolved is not None else None
 
 
-def validate_expense_candidate(
-    candidate: ExtractedExpense,
-    date_time: datetime,
-    *,
-    source: ExpenseSource,
-    receipt_discount: Decimal | None = None,
-) -> ExpenseCreate:
-    items = ITEMS_INPUT.validate_python(
+def validate_candidate_items(
+    items: Sequence[ExtractedExpenseItem],
+) -> list[ExpenseItemCreate]:
+    return ITEMS_INPUT.validate_python(
         [
             {
                 "name": item.name,
@@ -217,9 +237,113 @@ def validate_expense_candidate(
                 "unit": item.unit,
                 "amount": item.amount,
             }
-            for item in candidate.items
+            for item in items
         ]
     )
+
+
+def prepare_image_discounts(
+    candidate: ExtractedImageExpense,
+) -> tuple[list[ExpenseItemCreate], Decimal | None] | ExpenseClarification:
+    ambiguous = ClarificationReason.AMBIGUOUS_FINANCIAL_DATA
+    invalid = ClarificationReason.INVALID_FINANCIAL_DATA
+    if (candidate.receipt_discount is None) != (candidate.discount_basis is None):
+        return clarification(candidate, ambiguous, stage="discount_basis")
+    try:
+        discount = (
+            None
+            if candidate.receipt_discount is None
+            else DISCOUNT_INPUT.validate_python(candidate.receipt_discount)
+        )
+    except ValidationError as exc:
+        return clarification(
+            candidate, invalid, stage="discount_validation", validation_error=exc
+        )
+    basis = candidate.discount_basis
+
+    products = []
+    standalone = None
+    for item in candidate.items:
+        label = " ".join((item.name or "").casefold().strip(" :").split())
+        if label in UNSCOPED_DISCOUNT_LABELS:
+            return clarification(candidate, ambiguous, stage="discount_scope")
+        if label in RECEIPT_DISCOUNT_LABELS:
+            if (
+                standalone is not None
+                or item.amount is None
+                or not item.amount.startswith("-")
+                or item.item_discount is not None
+                or item.discount_basis is not None
+            ):
+                return clarification(candidate, ambiguous, stage="discount_scope")
+            standalone = item.amount.removeprefix("-")
+        else:
+            products.append(item)
+    if not products:
+        return clarification(
+            candidate, ClarificationReason.MISSING_ITEMS, stage="item_validation"
+        )
+
+    try:
+        items = validate_candidate_items(products)
+    except ValidationError as exc:
+        return clarification(
+            candidate, invalid, stage="expense_validation", validation_error=exc
+        )
+    for product, item in zip(products, items, strict=True):
+        if (product.item_discount is None) != (product.discount_basis is None):
+            return clarification(candidate, ambiguous, stage="item_discount_basis")
+        if product.item_discount is None:
+            continue
+        try:
+            item_discount = DISCOUNT_INPUT.validate_python(product.item_discount)
+        except ValidationError as exc:
+            return clarification(
+                candidate,
+                invalid,
+                stage="item_discount_validation",
+                validation_error=exc,
+            )
+        if product.discount_basis == "before_discount":
+            if item_discount > item.amount:
+                return clarification(candidate, invalid, stage="item_discount_amount")
+            item.amount -= item_discount
+
+    if standalone is not None:
+        if candidate.total_amount is None:
+            return clarification(candidate, ambiguous, stage="discount_basis")
+        try:
+            standalone_discount = DISCOUNT_INPUT.validate_python(standalone)
+            total = DISCOUNT_INPUT.validate_python(candidate.total_amount)
+        except ValidationError as exc:
+            return clarification(
+                candidate, invalid, stage="discount_validation", validation_error=exc
+            )
+        subtotal = sum((item.amount for item in items), Decimal(0))
+        if subtotal - standalone_discount == total:
+            verified_basis = "before_discount"
+        elif subtotal == total:
+            verified_basis = "after_discount"
+        else:
+            return clarification(
+                candidate, ClarificationReason.TOTAL_MISMATCH, stage="reconciliation"
+            )
+        if discount is not None and (
+            discount != standalone_discount or basis != verified_basis
+        ):
+            return clarification(candidate, ambiguous, stage="discount_basis")
+        discount, basis = standalone_discount, verified_basis
+    return items, discount if basis == "before_discount" else None
+
+
+def validate_expense_candidate(
+    candidate: ExtractedExpense,
+    date_time: datetime,
+    *,
+    source: ExpenseSource,
+    items: list[ExpenseItemCreate],
+    receipt_discount: Decimal | None = None,
+) -> ExpenseCreate:
     total_amount = candidate.total_amount
     if total_amount is None:
         total_amount = str(
@@ -250,7 +374,12 @@ async def get_recognition_reference(
 
 
 async def recognize_text(
-    session: AsyncSession, telegram_user_id: int, client: OpenAIResponses, text: str
+    session: AsyncSession,
+    telegram_user_id: int,
+    client: OpenAIResponses,
+    text: str,
+    *,
+    display_kyiv: bool = False,
 ) -> ExpenseRecognized | ExpenseClarification:
     instant, reference = await get_recognition_reference(session, telegram_user_id)
     candidate = await client.create_structured_response(
@@ -265,6 +394,7 @@ async def recognize_text(
         instant,
         reference,
         source=ExpenseSource.TEXT,
+        display_kyiv=display_kyiv,
     )
 
 
@@ -275,6 +405,8 @@ async def recognize_image(
     image: bytes,
     media_type: str,
     clock: tuple[datetime, datetime],
+    *,
+    display_kyiv: bool = False,
 ) -> ExpenseRecognized | ExpenseClarification:
     instant, reference = clock
     image_url = f"data:{media_type};base64,{b64encode(image).decode('ascii')}"
@@ -297,6 +429,7 @@ async def recognize_image(
         instant,
         reference,
         source=ExpenseSource.IMAGE,
+        display_kyiv=display_kyiv,
     )
 
 
@@ -308,6 +441,7 @@ async def save_recognized_expense(
     reference: datetime,
     *,
     source: ExpenseSource,
+    display_kyiv: bool = False,
 ) -> ExpenseRecognized | ExpenseClarification:
     if candidate.clarification_reason is not None:
         return clarification(candidate, candidate.clarification_reason, stage="ai")
@@ -324,33 +458,26 @@ async def save_recognized_expense(
 
     receipt_discount = None
     if isinstance(candidate, ExtractedImageExpense):
-        if (candidate.receipt_discount is None) != (candidate.discount_basis is None):
-            return clarification(
-                candidate,
-                ClarificationReason.AMBIGUOUS_FINANCIAL_DATA,
-                stage="discount_basis",
-            )
-        if candidate.receipt_discount is not None:
-            try:
-                discount = DISCOUNT_INPUT.validate_python(candidate.receipt_discount)
-            except ValidationError as exc:
-                return clarification(
-                    candidate,
-                    ClarificationReason.INVALID_FINANCIAL_DATA,
-                    stage="discount_validation",
-                    validation_error=exc,
-                )
-            if candidate.discount_basis == "before_discount":
-                receipt_discount = discount
+        prepared = prepare_image_discounts(candidate)
+        if isinstance(prepared, ExpenseClarification):
+            return prepared
+        items, receipt_discount = prepared
 
-    date_time = await resolve_expense_time(session, candidate, instant, reference)
-    if date_time is None:
+    times = await resolve_expense_time(session, candidate, instant, reference)
+    if times is None:
         return clarification(
             candidate, ClarificationReason.AMBIGUOUS_DATE, stage="date_validation"
         )
+    date_time, kyiv_local_time = times
     try:
+        if not isinstance(candidate, ExtractedImageExpense):
+            items = validate_candidate_items(candidate.items)
         payload = validate_expense_candidate(
-            candidate, date_time, source=source, receipt_discount=receipt_discount
+            candidate,
+            date_time,
+            source=source,
+            items=items,
+            receipt_discount=receipt_discount,
         )
     except ValidationError as exc:
         return clarification(
@@ -367,4 +494,8 @@ async def save_recognized_expense(
         return clarification(
             candidate, ClarificationReason.TOTAL_MISMATCH, stage="reconciliation"
         )
-    return ExpenseRecognized(expense=ExpenseResponse.model_validate(record))
+    response = ExpenseResponse.model_validate(record)
+    if display_kyiv:
+        offset = kyiv_local_time - date_time.astimezone(UTC).replace(tzinfo=None)
+        response.expense_date = kyiv_local_time.replace(tzinfo=timezone(offset))
+    return ExpenseRecognized(expense=response)

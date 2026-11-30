@@ -1,0 +1,66 @@
+from decimal import Decimal
+
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from spend_mind.schemas.expense import ExpenseResponse
+
+TELEGRAM_TEXT_LIMIT = 4096
+EXPENSE_CALLBACK_PREFIX = "expense:"
+
+
+def decimal_text(value: Decimal) -> str:
+    return format(value.normalize(), "f")
+
+
+def split_message(text: str) -> list[str]:
+    """Split on line boundaries when possible and count UTF-16 code units."""
+    parts: list[str] = []
+    start = width = 0
+    newline = -1
+    for index, char in enumerate(text):
+        char_width = 2 if ord(char) > 0xFFFF else 1
+        if width + char_width > TELEGRAM_TEXT_LIMIT:
+            stop = newline + 1 if newline >= start else index
+            parts.append(text[start:stop].rstrip("\n") or text[start:stop])
+            start = stop
+            width = len(text[start:index].encode("utf-16-le")) // 2
+            newline = -1
+        width += char_width
+        if char == "\n":
+            newline = index
+    if start < len(text):
+        parts.append(text[start:])
+    return parts
+
+
+def expense_preview(expense: ExpenseResponse) -> list[str]:
+    lines = [
+        "Розпізнана витрата",
+        f"Магазин: {expense.merchant or 'не вказано'}",
+        f"Дата: {expense.expense_date:%d.%m.%Y %H:%M} (Київ)",
+        "",
+    ]
+    for item in expense.items:
+        unit = f" {item.unit}" if item.unit else ""
+        lines.append(
+            f"• {item.name} — {decimal_text(item.quantity)}{unit}, {item.amount:.2f} {expense.currency}"
+        )
+    lines += ["", f"Разом: {expense.total_amount:.2f} {expense.currency}"]
+    return split_message("\n".join(lines))
+
+
+def expense_keyboard(expense_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Підтвердити",
+                    callback_data=f"{EXPENSE_CALLBACK_PREFIX}confirm:{expense_id}",
+                ),
+                InlineKeyboardButton(
+                    text="Відхилити",
+                    callback_data=f"{EXPENSE_CALLBACK_PREFIX}reject:{expense_id}",
+                ),
+            ]
+        ]
+    )
