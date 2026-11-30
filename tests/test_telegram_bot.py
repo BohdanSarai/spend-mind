@@ -150,8 +150,26 @@ def telegram_update(
 @pytest.mark.parametrize(
     ("created", "reply"),
     [
-        (True, "Вітаю у SpendMind! Ваш профіль і стандартні категорії готові."),
-        (False, "Ваш профіль SpendMind уже готовий."),
+        (
+            True,
+            (
+                "Вітаю у SpendMind! Ваш профіль і стандартні категорії готові.\n\n"
+                "Надсилайте витрати та запитання щодо витрат звичайним текстом — "
+                "команди не потрібні.\n\n"
+                "Щоб видалити всі власні витрати, надішліть /clear_expenses "
+                "і підтвердьте дію."
+            ),
+        ),
+        (
+            False,
+            (
+                "Ваш профіль SpendMind уже готовий.\n\n"
+                "Надсилайте витрати та запитання щодо витрат звичайним текстом — "
+                "команди не потрібні.\n\n"
+                "Щоб видалити всі власні витрати, надішліть /clear_expenses "
+                "і підтвердьте дію."
+            ),
+        ),
         (None, "Не вдалося підготувати профіль. Спробуйте /start пізніше."),
     ],
 )
@@ -174,6 +192,9 @@ async def test_private_start_uses_sender_id_and_reports_result(
         )
     register.assert_awaited_once_with(123)
     answer.assert_awaited_once_with(reply)
+    if created is not None:
+        assert "/ask" not in reply
+        assert "/cancel" not in reply
 
 
 @pytest.mark.asyncio

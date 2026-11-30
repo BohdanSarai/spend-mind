@@ -829,6 +829,42 @@ async def test_telegram_expense_edit_flow(
 
 
 @pytest.mark.asyncio
+async def test_edit_prompt_has_inline_cancel_button(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = AsyncMock()
+    monkeypatch.setattr(CallbackQuery, "answer", AsyncMock())
+    monkeypatch.setattr(Message, "answer", answer)
+    monkeypatch.setattr(Message, "edit_reply_markup", AsyncMock())
+    backend = Mock(
+        get_expense=AsyncMock(return_value=(detail(), TAG)),
+        edit_expense=AsyncMock(),
+        process_text=AsyncMock(),
+    )
+    router = dispatcher()
+    active_users: set[int] = set()
+    async with Bot(token=TOKEN) as bot:
+        await router.feed_update(
+            bot, callback_update(button(2)), backend=backend, active_users=active_users
+        )
+        prompt_markup = answer.await_args.kwargs["reply_markup"]
+        cancel_button = prompt_markup.inline_keyboard[0][0]
+        assert cancel_button.text == "Скасувати редагування"
+        assert cancel_button.callback_data == button(2).replace(":e:", ":x:")
+
+        await router.feed_update(
+            bot,
+            callback_update(cancel_button.callback_data),
+            backend=backend,
+            active_users=active_users,
+        )
+
+    backend.edit_expense.assert_not_awaited()
+    backend.process_text.assert_not_awaited()
+    assert answer.await_args.args == ("Редагування скасовано.",)
+
+
+@pytest.mark.asyncio
 async def test_old_confirmation_refreshes_without_confirming(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

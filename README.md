@@ -8,6 +8,7 @@ Manually entering receipts takes time, and reading a receipt correctly does not 
 
 ## Demo
 
+- **Telegram bot**: [SpendMindAssistantBot](https://t.me/SpendMindAssistantBot). Send `/start` to begin.
 - **Screenshots** · Space for text entry, receipt review with confirmation buttons, and an analytics reply.
 - **Demo video** · Space for a walkthrough from recording a purchase to querying confirmed spending.
 
@@ -15,10 +16,12 @@ Manually entering receipts takes time, and reading a receipt correctly does not 
 
 | Surface | What you can do |
 | --- | --- |
-| Telegram | Register with `/start`, describe a purchase, upload a receipt photo, confirm or reject a draft, and ask spending questions in plain text or with `/ask`. The bot uses long polling and accepts private chats. |
+| Telegram | Send `/start` to begin. Describe purchases and ask spending questions in ordinary text. Upload a receipt photo, review and edit pending drafts with AI, confirm them, or delete a pending draft. Cancel an edit with the inline “Cancel editing” button. Use `/clear_expenses` to request deletion of your expenses after confirmation. The bot uses long polling and accepts private chats. |
 | Internal API | Create expenses manually, list and filter them, view details, edit pending drafts, delete expenses, and manage personal categories. When deleting a category in use, you can reassign its items or leave them uncategorized. |
 | Financial processing | Record expenses in UAH, USD, or EUR. Confirming a USD or EUR expense uses the National Bank of Ukraine’s historical exchange rate for the expense date in Europe/Kyiv. Confirmed expenses are aggregated in UAH. |
 | Product catalogue | After confirmation, eligible expense items can be linked to products in a shared catalogue. The service uses exact normalized names and semantic candidates when resolving product identity. |
+
+Telegram users can edit pending drafts with AI, and the bot displays the revised draft for review. Rejecting a pending draft physically deletes it and its items. The `/clear_expenses` command previews the number of expenses and offers a user-bound, one-time confirmation that expires after 120 seconds. Receipt extraction makes one corrective AI attempt after financial validation or total reconciliation fails; the backend saves a draft only after successful validation. ETags prevent stale draft buttons from acting on a newer version. The application is deployed on Railway. The automated suite contains 371 tests, including PostgreSQL integration tests when configured.
 
 ## Technology Stack
 
@@ -37,11 +40,11 @@ flowchart LR
     Services -->|"Historical exchange rates"| NBU["National Bank of Ukraine"]
 ```
 
-**Recording an expense.** The backend classifies ordinary text and routes purchase descriptions to extraction. Receipt photos use the image extraction route. Valid results become `pending` expenses. Confirmation lets the user catch recognition errors before amounts appear in reports. The backend validates item totals, reconciles applicable discounts, and stores the exchange rate and UAH amount on confirmation. Eligible catalogue links are processed after the confirmation transaction commits.
+**Recording and reviewing an expense.** The backend classifies ordinary text and routes purchase descriptions to extraction. Receipt photos use the image extraction route. If financial validation or reconciliation fails, one corrective request asks the model to re-read the receipt; no draft is stored until backend validation succeeds. Valid results become `pending` expenses. The user can ask AI to edit the draft in response to a correction, then reviews the updated draft and confirms it. A changed draft receives a new ETag, so buttons from an older version cannot confirm or delete it. Confirmation lets the user catch recognition errors before amounts appear in reports. The backend validates item totals, reconciles applicable discounts, and stores the exchange rate and UAH amount on confirmation. Eligible catalogue links are processed after the confirmation transaction commits.
 
 **Answering a spending question.** The model requests an allowed analytics tool. The backend validates its arguments, queries the current user's confirmed expenses, and renders the financial figures from database results. PostgreSQL performs the aggregation, with date filtering and grouping based on Europe/Kyiv.
 
-**Ownership and idempotency.** The bot derives identity from Telegram's `from_user.id` and sends it with the internal token. The backend authenticates the request, resolves the account, and scopes queries and writes to that account. Registration uses a unique Telegram ID and creates default categories in the same transaction. Confirmation atomically changes `pending` to `confirmed`. Repeating a successful confirmation returns the stored result, including the original exchange rate, without scheduling catalogue work again.
+**Ownership and idempotency.** The bot derives identity from Telegram's `from_user.id` and sends it with the internal token. The backend authenticates the request, resolves the account, and scopes queries and writes to that account. Registration uses a unique Telegram ID and creates default categories in the same transaction. Confirmation atomically changes `pending` to `confirmed`. Repeating a successful confirmation returns the stored result, including the original exchange rate, without scheduling catalogue work again. ETags protect draft edits and destructive actions against stale buttons. `/clear_expenses` previews the count and requires a one-time confirmation bound to the Telegram user; the confirmation expires after 120 seconds. The backend deletes that user's expenses and their items atomically while preserving the profile, categories, and shared product catalogue.
 
 ## AI Integration
 
@@ -66,7 +69,7 @@ Expense items keep their original names and can hold a separate cleaned catalogu
 
 ## Local Setup and Launch
 
-Install Python 3.13, uv, and Docker with Docker Compose. Run the commands from the repository root.
+Install Python 3.13, uv, and Docker with Docker Compose for local development. The production application is deployed on Railway. Run the following local commands from the repository root.
 
 ```bash
 cp .env.example .env
@@ -92,7 +95,7 @@ uv run python -m spend_mind.bot
 
 ## Testing
 
-The suite mocks external APIs. PostgreSQL integration tests are skipped when their database port variables are unset.
+The suite mocks external APIs and makes no paid OpenAI, Telegram, or NBU requests. It contains 371 automated tests. PostgreSQL integration tests are skipped when their database port variables are unset.
 
 ```bash
 uv run python -m pytest -p no:cacheprovider
@@ -159,6 +162,8 @@ Run this block from the repository root in Bash. It uses a disposable PostgreSQL
 
 - The internal token is a service credential. Keep backend endpoints private and store credentials in the two local environment files.
 - JPEG, PNG, and WebP uploads are validated by file content and limited to 10 MiB and 25 million pixels. Original images are processed in memory. Responses API calls use `store=False`.
+- Receipt extraction depends on model interpretation. The backend performs strict financial validation and makes at most one corrective AI attempt; some unclear receipts still require the user to provide clarification.
+- Telegram's `/clear_expenses` confirmation is held in process memory and expires after 120 seconds. A bot restart invalidates outstanding confirmation buttons, which must be requested again.
 - Catalogue writes use cleaned item labels and backend privacy checks. Those checks are heuristic, so only suitable labels are eligible for sharing.
 - Catalogue linking uses in-process background tasks. An interrupted process can leave items unlinked. Unique normalized names protect against exact duplicates. Concurrent requests with different normalized names can still create semantic duplicates.
 - Product retrieval uses exact vector search without an approximate vector index, so search cost grows with the catalogue.

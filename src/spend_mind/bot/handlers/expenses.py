@@ -27,6 +27,7 @@ from spend_mind.bot.backend import (
 )
 from spend_mind.bot.expense_preview import (
     EXPENSE_CALLBACK_PREFIX,
+    expense_edit_cancel_keyboard,
     expense_keyboard,
     expense_preview,
     split_message,
@@ -237,7 +238,7 @@ async def transition_callback(
         await callback.answer()
         return
     match = re.fullmatch(
-        r"expense:(?:(c|e|r):([1-9][0-9]{0,9}):([A-Za-z0-9_-]{43})|(confirm|reject):([1-9][0-9]{0,9}))",
+        r"expense:(?:(c|e|r|x):([1-9][0-9]{0,9}):([A-Za-z0-9_-]{43})|(confirm|reject):([1-9][0-9]{0,9}))",
         callback.data or "",
     )
     expense_id = int(match[2] or match[5]) if match else 0
@@ -259,6 +260,18 @@ async def transition_callback(
         tag = f'"{urlsafe_b64decode(match[3] + "=").hex()}"'
         if action == "e":
             await begin_edit(message, backend, user_id, expense_id, tag, state)
+            return
+        if action == "x":
+            edit = await state.get_data()
+            if (
+                edit.get("expense_edit_id") != expense_id
+                or edit.get("expense_edit_etag") != tag
+            ):
+                await message.answer("Це редагування вже не активне.")
+                return
+            await state.clear()
+            await remove_expense_buttons(message)
+            await message.answer("Редагування скасовано.")
             return
         try:
             if action == "c":
@@ -316,7 +329,8 @@ async def begin_edit(
     else:
         await state.set_data({"expense_edit_id": expense_id, "expense_edit_etag": tag})
         await message.answer(
-            "Напишіть, що виправити у витраті. Для скасування надішліть /cancel."
+            "Напишіть, що виправити у витраті.",
+            reply_markup=expense_edit_cancel_keyboard(expense_id, tag),
         )
 
 

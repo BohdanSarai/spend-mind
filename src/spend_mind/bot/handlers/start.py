@@ -18,12 +18,18 @@ async def start(message: Message, backend: BackendClient) -> None:
         )
         return
 
-    if created:
-        await message.answer(
-            "Вітаю у SpendMind! Ваш профіль і стандартні категорії готові."
-        )
-    else:
-        await message.answer("Ваш профіль SpendMind уже готовий.")
+    greeting = (
+        "Вітаю у SpendMind! Ваш профіль і стандартні категорії готові."
+        if created
+        else "Ваш профіль SpendMind уже готовий."
+    )
+    await message.answer(
+        f"{greeting}\n\n"
+        "Надсилайте витрати та запитання щодо витрат звичайним текстом — "
+        "команди не потрібні.\n\n"
+        "Щоб видалити всі власні витрати, надішліть /clear_expenses "
+        "і підтвердьте дію."
+    )
 
 
 def create_start_router() -> Router:

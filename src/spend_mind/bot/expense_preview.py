@@ -74,3 +74,17 @@ def expense_keyboard(expense_id: int, etag: str) -> InlineKeyboardMarkup:
             ]
         ]
     )
+
+
+def expense_edit_cancel_keyboard(expense_id: int, etag: str) -> InlineKeyboardMarkup:
+    version = urlsafe_b64encode(bytes.fromhex(etag.strip('"'))).decode().rstrip("=")
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Скасувати редагування",
+                    callback_data=f"{EXPENSE_CALLBACK_PREFIX}x:{expense_id}:{version}",
+                )
+            ]
+        ]
+    )
