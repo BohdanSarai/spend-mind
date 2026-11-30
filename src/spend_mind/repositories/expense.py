@@ -17,6 +17,13 @@ async def get_kyiv_reference(session: AsyncSession) -> tuple[datetime, datetime]
     return row[0], row[1]
 
 
+async def get_kyiv_wall_time(session: AsyncSession, instant: datetime) -> datetime:
+    utc_instant = cast(instant, DateTime(timezone=True))
+    return (
+        await session.execute(select(func.timezone("Europe/Kyiv", utc_instant)))
+    ).scalar_one()
+
+
 async def resolve_kyiv_local_time(
     session: AsyncSession, local_time: datetime
 ) -> datetime | None:

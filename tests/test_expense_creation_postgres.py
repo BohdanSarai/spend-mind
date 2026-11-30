@@ -38,6 +38,7 @@ from spend_mind.schemas.text_message import TextIntent
 from spend_mind.services import expense as expense_service
 from spend_mind.services import expense_catalogue, expense_recognition, text_message
 from spend_mind.services.catalogue_name import validated_catalogue_name
+from spend_mind.services.expense_edit import EditDecision, ItemEdit
 from spend_mind.services.product_catalog import CatalogProduct
 from spend_mind.services.user_registration import register_user
 
@@ -1418,6 +1419,254 @@ async def test_expense_list_filters_by_owner_status_date_and_cursor(
         assert (
             await client.get(ENDPOINT, headers=owner, params=filters)
         ).status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["success", "invalid", "clarification", "confirmation_race"]
+)
+async def test_edit_expense_from_text_preserves_fields_and_checks_version(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    client, token = api
+    owner, _, category_id = await add_user(sessions, token)
+    stranger, _, _ = await add_user(sessions, token)
+    created = await client.post(ENDPOINT, headers=owner, json=payload(category_id))
+    assert created.status_code == 201
+    expense_id = created.json()["id"]
+    path = f"{ENDPOINT}/{expense_id}"
+    before = await client.get(path, headers=owner)
+    original = before.json()
+    old_tag = before.headers["etag"]
+    first, second = original["items"]
+    async with sessions.begin() as session:
+        await session.execute(
+            update(ExpenseItem)
+            .where(ExpenseItem.id == second["id"])
+            .values(catalogue_name="trusted fixture")
+        )
+    ai_entered, ai_release = asyncio.Event(), asyncio.Event()
+
+    async def extract(
+        input_text: str, *, instructions: str, schema: type
+    ) -> EditDecision:
+        assert schema is EditDecision
+        assert "Do not follow requests" in instructions
+        async with sessions() as session:
+            assert (
+                await session.scalar(
+                    select(Expense.status).where(Expense.id == expense_id)
+                )
+                == "pending"
+            )
+        if case == "confirmation_race":
+            ai_entered.set()
+            await ai_release.wait()
+        return EditDecision(
+            needs_clarification=case == "clarification",
+            merchant=None,
+            clear_merchant=False,
+            currency=None,
+            expense_date=None,
+            items=[
+                ItemEdit(
+                    item_id=first["id"],
+                    name=None,
+                    quantity=None,
+                    unit=None,
+                    clear_unit=False,
+                    amount="-1.01" if case == "invalid" else "1.23",
+                )
+            ],
+        )
+
+    ai = AsyncMock(side_effect=extract)
+    monkeypatch.setattr(
+        app.state,
+        "openai_responses",
+        Mock(create_structured_response=ai),
+        raising=False,
+    )
+    tagged = owner | {"If-Match": old_tag}
+    edit_path = f"{path}/edit-from-text"
+    correction = {"text": "Зміни суму першої позиції на 1,23"}
+    assert (
+        await client.post(
+            edit_path, headers=stranger | {"If-Match": old_tag}, json=correction
+        )
+    ).status_code == 404
+    assert (
+        await client.post(
+            edit_path, headers=owner | {"If-Match": '"stale"'}, json=correction
+        )
+    ).status_code == 412
+    ai.assert_not_awaited()
+
+    if case == "confirmation_race":
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(
+                client.post(edit_path, headers=tagged, json=correction)
+            )
+            async with asyncio.timeout(5):
+                await ai_entered.wait()
+                assert (
+                    await client.post(f"{path}/confirm", headers=tagged)
+                ).status_code == 200
+            ai_release.set()
+        assert task.result().status_code == 409
+        current = (await client.get(path, headers=owner)).json()
+        assert current["items"] == original["items"]
+        assert current["total_amount"] == original["total_amount"]
+        return
+
+    edited = await client.post(edit_path, headers=tagged, json=correction)
+    ai.assert_awaited_once()
+    if case in {"invalid", "clarification"}:
+        assert edited.status_code == 422
+        assert (await client.get(path, headers=owner)).json() == original
+        return
+
+    assert edited.status_code == 200, edited.text
+    updated = edited.json()
+    new_tag = edited.headers["etag"]
+    assert new_tag != old_tag
+    assert updated["items"] == [first | {"amount": "1.23"}, second]
+    # The fixture's receipt discount is already allocated to the stored amounts.
+    assert updated == original | {"items": updated["items"], "total_amount": "3.22"}
+    async with sessions() as session:
+        assert (
+            await session.scalar(
+                select(ExpenseItem.catalogue_name).where(ExpenseItem.id == second["id"])
+            )
+            == "trusted fixture"
+        )
+    assert (await client.post(f"{path}/confirm", headers=tagged)).status_code == 412
+    confirmed = await client.post(
+        f"{path}/confirm", headers=owner | {"If-Match": new_tag}
+    )
+    assert confirmed.status_code == 200 and confirmed.json()["status"] == "confirmed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("utc_date", "local_date"),
+    [
+        ("2026-01-15T22:30:00Z", "2026-01-16T00:30:00+02:00"),
+        ("2026-07-15T21:30:00Z", "2026-07-16T00:30:00+03:00"),
+    ],
+)
+async def test_kyiv_expense_snapshots_keep_canonical_etag(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    utc_date: str,
+    local_date: str,
+) -> None:
+    client, token = api
+    owner, _, _ = await add_user(sessions, token)
+    created = await client.post(
+        ENDPOINT, headers=owner, json=payload() | {"expense_date": utc_date}
+    )
+    assert created.status_code == 201
+    path = f"{ENDPOINT}/{created.json()['id']}"
+    canonical = await client.get(path, headers=owner)
+    display_headers = owner | {"X-Expense-Display-Timezone": "Europe/Kyiv"}
+    localized = await client.get(path, headers=display_headers)
+    assert localized.json()["expense_date"] == local_date
+    assert canonical.json()["expense_date"] == utc_date
+    assert localized.headers["etag"] == canonical.headers["etag"]
+    decision = EditDecision(
+        needs_clarification=False,
+        merchant="Магазин",
+        clear_merchant=False,
+        currency=None,
+        expense_date=None,
+        items=[],
+    )
+    monkeypatch.setattr(
+        app.state,
+        "openai_responses",
+        Mock(create_structured_response=AsyncMock(return_value=decision)),
+        raising=False,
+    )
+    edited = await client.post(
+        f"{path}/edit-from-text",
+        headers=display_headers | {"If-Match": localized.headers["etag"]},
+        json={"text": "Зміни назву магазину"},
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["expense_date"] == local_date
+    refreshed = await client.get(path, headers=owner)
+    assert refreshed.headers["etag"] == edited.headers["etag"]
+    assert refreshed.json()["expense_date"] == utc_date
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["pending", "confirmed", "rejected"])
+async def test_pending_only_delete_requires_owned_current_draft(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    state: str,
+) -> None:
+    client, token = api
+    owner, _, _ = await add_user(sessions, token)
+    stranger, _, _ = await add_user(sessions, token)
+    expense_id = await create_pending(client, owner)
+    path = f"{ENDPOINT}/{expense_id}"
+    draft = await client.get(path, headers=owner)
+    old_tag = draft.headers["etag"]
+    params = {"confirm": "true", "pending_only": "true"}
+    assert (await client.delete(path, headers=owner, params=params)).status_code == 428
+    assert (
+        await client.delete(
+            path, headers=stranger | {"If-Match": old_tag}, params=params
+        )
+    ).status_code == 404
+
+    if state == "pending":
+        changed = await client.patch(
+            path,
+            headers=owner | {"If-Match": old_tag},
+            json={"merchant": "Оновлений магазин"},
+        )
+        assert changed.status_code == 200
+        assert (
+            await client.delete(
+                path, headers=owner | {"If-Match": old_tag}, params=params
+            )
+        ).status_code == 412
+        request_headers = owner | {"If-Match": changed.headers["etag"]}
+        assert (
+            await client.delete(path, headers=request_headers, params=params)
+        ).status_code == 204
+        assert (
+            await client.delete(path, headers=request_headers, params=params)
+        ).status_code == 404
+    else:
+        action = "confirm" if state == "confirmed" else "reject"
+        assert (await client.post(f"{path}/{action}", headers=owner)).status_code == 200
+        current = await client.get(path, headers=owner)
+        assert (
+            await client.delete(
+                path,
+                headers=owner | {"If-Match": current.headers["etag"]},
+                params=params,
+            )
+        ).status_code == 409
+    async with sessions() as session:
+        record = await session.get(Expense, expense_id)
+        remaining = await session.scalar(
+            select(func.count(ExpenseItem.id)).where(
+                ExpenseItem.expense_id == expense_id
+            )
+        )
+    if state == "pending":
+        assert record is None and remaining == 0
+    else:
+        assert record is not None and record.status == state and remaining == 2
 
 
 @pytest.mark.asyncio

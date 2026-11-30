@@ -20,6 +20,7 @@ from spend_mind.bot.expense_preview import (
     expense_preview,
 )
 from spend_mind.bot.handlers import expenses
+from spend_mind.schemas.expense import ExpenseDetail
 from spend_mind.schemas.expense_analytics_chat import ExpenseAnalyticsAnswer
 from spend_mind.schemas.expense_extraction import (
     ExpenseClarification,
@@ -28,6 +29,8 @@ from spend_mind.schemas.expense_extraction import (
 from spend_mind.schemas.text_message import TextExpenseResult
 
 TOKEN = "123456:fake-telegram-token"
+TAG = '"' + "ab" * 32 + '"'
+NEW_TAG = '"' + "cd" * 32 + '"'
 CLARIFICATION = {
     "outcome": "clarification_required",
     "reason": "missing_amount",
@@ -61,6 +64,20 @@ def recognized() -> ExpenseRecognized:
             },
         }
     )
+
+
+def detail(result: ExpenseRecognized | None = None) -> ExpenseDetail:
+    return ExpenseDetail(
+        **(result or recognized()).expense.model_dump(),
+        exchange_rate=None,
+        amount_uah=None,
+    )
+
+
+def button(index: int, tag: str = TAG) -> str:
+    data = expense_keyboard(25, tag).inline_keyboard[0][index].callback_data
+    assert data is not None
+    return data
 
 
 def update(user_id: int, chat_type: str = "private", **fields: object) -> Update:
@@ -443,7 +460,10 @@ async def test_expense_updates_for_other_users_continue_while_one_user_is_busy(
             await release.wait()
         return TextExpenseResult(result=recognized())
 
-    backend = Mock(process_text=AsyncMock(side_effect=recognize))
+    backend = Mock(
+        process_text=AsyncMock(side_effect=recognize),
+        get_expense=AsyncMock(return_value=(detail(), TAG)),
+    )
     router = dispatcher()
     active_users: set[int] = set()
     async with Bot(token=TOKEN) as bot, asyncio.TaskGroup() as tasks:
@@ -488,7 +508,10 @@ async def test_photo_download_is_bounded_in_memory(
         return destination
 
     monkeypatch.setattr(Bot, "download", download)
-    backend = Mock(recognize_image=AsyncMock(return_value=recognized()))
+    backend = Mock(
+        recognize_image=AsyncMock(return_value=recognized()),
+        get_expense=AsyncMock(return_value=(detail(), TAG)),
+    )
     photo = [
         {
             "file_id": "small",
@@ -523,8 +546,8 @@ async def test_photo_download_is_bounded_in_memory(
 @pytest.mark.parametrize(
     ("data", "chat_type", "action"),
     [
-        ("expense:confirm:25", "private", "confirm"),
-        ("expense:reject:25", "private", "reject"),
+        (button(0), "private", "confirm"),
+        (button(1), "private", "reject"),
         ("expense:confirm:2147483648", "private", None),
         ("expense:delete:25", "private", None),
         ("expense:confirm:25", "group", None),
@@ -537,7 +560,7 @@ async def test_expense_buttons_use_callback_sender_and_validate_action(
     monkeypatch.setattr(CallbackQuery, "answer", ack)
     monkeypatch.setattr(Message, "edit_reply_markup", edit)
     monkeypatch.setattr(Message, "answer", answer)
-    backend = Mock(transition_expense=AsyncMock())
+    backend = Mock(transition_expense=AsyncMock(), discard_expense=AsyncMock())
     router = dispatcher()
     async with Bot(token=TOKEN) as bot:
         for _ in range(2):
@@ -550,7 +573,15 @@ async def test_expense_buttons_use_callback_sender_and_validate_action(
     assert ack.await_count == 2
     if action is None:
         backend.transition_expense.assert_not_awaited()
+        backend.discard_expense.assert_not_awaited()
         edit.assert_not_awaited()
+    elif action == "reject":
+        backend.transition_expense.assert_not_awaited()
+        assert [call.args for call in backend.discard_expense.await_args_list] == [
+            (123, 25, TAG),
+            (123, 25, TAG),
+        ]
+        assert answer.await_args.args == ("Чернетку витрати видалено.",)
     else:
         assert [call.args for call in backend.transition_expense.await_args_list] == [
             (123, 25, action),
@@ -558,6 +589,80 @@ async def test_expense_buttons_use_callback_sender_and_validate_action(
         ]
         assert edit.await_count == 2
         assert answer.await_count == 2
+        if action == "confirm":
+            assert all(
+                call.kwargs == {"if_match": TAG}
+                for call in backend.transition_expense.await_args_list
+            )
+
+
+@pytest.mark.asyncio
+async def test_discard_buttons_refresh_stale_and_handle_repeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = AsyncMock()
+    monkeypatch.setattr(CallbackQuery, "answer", AsyncMock())
+    monkeypatch.setattr(Message, "answer", answer)
+    monkeypatch.setattr(Message, "edit_reply_markup", AsyncMock())
+    backend = Mock(
+        get_expense=AsyncMock(return_value=(detail(), NEW_TAG)),
+        discard_expense=AsyncMock(
+            side_effect=[
+                ExpenseRequestFailed(ExpenseRequestError.STALE),
+                None,
+                ExpenseRequestFailed(ExpenseRequestError.NOT_FOUND),
+            ]
+        ),
+    )
+    async with Bot(token=TOKEN) as bot:
+        router = dispatcher()
+        for data in (
+            "expense:reject:25",
+            button(1),
+            button(1, NEW_TAG),
+            button(1, NEW_TAG),
+        ):
+            await router.feed_update(
+                bot, callback_update(data), backend=backend, active_users=set()
+            )
+    assert [call.args for call in backend.discard_expense.await_args_list] == [
+        (123, 25, TAG),
+        (123, 25, NEW_TAG),
+        (123, 25, NEW_TAG),
+    ]
+    assert backend.get_expense.await_count == 2
+    assert answer.await_args.args == ("Витрату вже не знайдено.",)
+
+
+@pytest.mark.asyncio
+async def test_backend_client_requests_kyiv_time_and_pending_discard() -> None:
+    requests = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "DELETE":
+            assert dict(request.url.params) == {
+                "confirm": "true",
+                "pending_only": "true",
+            }
+            return httpx.Response(204)
+        assert request.headers["X-Expense-Display-Timezone"] == "Europe/Kyiv"
+        return httpx.Response(
+            200, json=detail().model_dump(mode="json"), headers={"ETag": TAG}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="http://backend"
+    ) as transport:
+        backend = BackendClient(transport, SecretStr("fake"))
+        snapshot, _ = await backend.get_expense(123, 25)
+        updated, _ = await backend.edit_expense(123, 25, TAG, "Зміни суму")
+        await backend.discard_expense(123, 25, TAG)
+    assert "01.12.2026 00:30 (Київ)" in expense_preview(snapshot)[0]
+    assert "01.12.2026 00:30 (Київ)" in expense_preview(updated)[0]
+    assert [request.method for request in requests] == ["GET", "POST", "DELETE"]
+    assert all(request.headers["X-Telegram-User-Id"] == "123" for request in requests)
+    assert all(request.headers["If-Match"] == TAG for request in requests[1:])
 
 
 @pytest.mark.asyncio
@@ -576,7 +681,7 @@ async def test_confirmation_rate_error_leaves_buttons_available(
     async with Bot(token=TOKEN) as bot:
         await dispatcher().feed_update(
             bot,
-            callback_update("expense:confirm:25"),
+            callback_update(button(0)),
             backend=backend,
             active_users=set(),
         )
@@ -601,8 +706,84 @@ async def test_long_preview_keeps_telegram_limits_and_only_last_message_has_butt
     monkeypatch.setattr(Message, "answer", answer)
     message = update(123, text="Кава").message
     assert message is not None
-    await expenses.send_recognition(message, result)
+    backend = Mock(get_expense=AsyncMock(return_value=(detail(result), TAG)))
+    await expenses.send_recognition(message, result, backend)
     assert all(
         "reply_markup" not in call.kwargs for call in answer.await_args_list[:-1]
     )
-    assert answer.await_args.kwargs["reply_markup"] == expense_keyboard(25)
+    assert answer.await_args.kwargs["reply_markup"] == expense_keyboard(25, TAG)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_telegram_expense_edit_flow(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    answer = AsyncMock()
+    monkeypatch.setattr(CallbackQuery, "answer", AsyncMock())
+    monkeypatch.setattr(Message, "answer", answer)
+    backend = Mock(
+        get_expense=AsyncMock(return_value=(detail(), TAG)),
+        edit_expense=AsyncMock(
+            return_value=(
+                detail().model_copy(update={"merchant": "Новий магазин"}),
+                NEW_TAG,
+            )
+        ),
+        process_text=AsyncMock(),
+    )
+    router = dispatcher()
+    active_users: set[int] = set()
+    async with Bot(token=TOKEN) as bot:
+        await router.feed_update(
+            bot, callback_update(button(2)), backend=backend, active_users=active_users
+        )
+        await router.feed_update(
+            bot,
+            update(123, text="/cancel" if cancel else "Зміни магазин"),
+            backend=backend,
+            active_users=active_users,
+        )
+    backend.get_expense.assert_awaited_once_with(123, 25)
+    backend.process_text.assert_not_awaited()
+    if cancel:
+        backend.edit_expense.assert_not_awaited()
+        assert answer.await_args.args == ("Редагування скасовано.",)
+    else:
+        backend.edit_expense.assert_awaited_once_with(123, 25, TAG, "Зміни магазин")
+        assert "Новий магазин" in answer.await_args.args[0]
+        assert answer.await_args.kwargs["reply_markup"] == expense_keyboard(25, NEW_TAG)
+
+
+@pytest.mark.asyncio
+async def test_old_confirmation_refreshes_without_confirming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = AsyncMock()
+    monkeypatch.setattr(CallbackQuery, "answer", AsyncMock())
+    monkeypatch.setattr(Message, "answer", answer)
+    monkeypatch.setattr(Message, "edit_reply_markup", AsyncMock())
+    backend = Mock(
+        get_expense=AsyncMock(return_value=(detail(), NEW_TAG)),
+        transition_expense=AsyncMock(
+            side_effect=ExpenseRequestFailed(ExpenseRequestError.STALE)
+        ),
+    )
+    async with Bot(token=TOKEN) as bot:
+        router = dispatcher()
+        for data in ("expense:confirm:25", button(0)):
+            await router.feed_update(
+                bot, callback_update(data), backend=backend, active_users=set()
+            )
+    backend.transition_expense.assert_awaited_once_with(
+        123, 25, "confirm", if_match=TAG
+    )
+    assert answer.await_args.kwargs["reply_markup"] == expense_keyboard(25, NEW_TAG)
+    assert (
+        len(
+            expense_keyboard(2**31 - 1, TAG)
+            .inline_keyboard[0][0]
+            .callback_data.encode()
+        )
+        == 64
+    )

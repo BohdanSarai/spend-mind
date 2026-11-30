@@ -1,11 +1,12 @@
 import asyncio
+import re
 from enum import StrEnum
 from typing import Literal
 
 import httpx
 from pydantic import SecretStr, TypeAdapter
 
-from spend_mind.schemas.expense import ExpenseTransitionResponse
+from spend_mind.schemas.expense import ExpenseDetail, ExpenseTransitionResponse
 from spend_mind.schemas.expense_analytics_chat import (
     ExpenseAnalyticsAnswer,
     ExpenseAnalyticsQuestion,
@@ -29,6 +30,8 @@ class ExpenseRequestError(StrEnum):
     NOT_REGISTERED = "not_registered"
     NOT_FOUND = "not_found"
     CONFLICT = "conflict"
+    STALE = "stale"
+    EDIT_CLARIFICATION = "edit_clarification"
     INVALID_INPUT = "invalid_input"
     IMAGE_TOO_LARGE = "image_too_large"
     INVALID_IMAGE = "invalid_image"
@@ -56,6 +59,8 @@ def expense_response_error(
         )
     if response.status_code == 409:
         return ExpenseRequestError.CONFLICT
+    if response.status_code == 412:
+        return ExpenseRequestError.STALE
     if response.status_code == 413:
         return ExpenseRequestError.IMAGE_TOO_LARGE
     if response.status_code == 415:
@@ -70,6 +75,8 @@ def expense_response_error(
             return ExpenseRequestError.INVALID_IMAGE
         if detail == "exchange_rate_unavailable":
             return ExpenseRequestError.RATE_UNAVAILABLE
+        if detail == "expense_edit_clarification_required":
+            return ExpenseRequestError.EDIT_CLARIFICATION
         if response.status_code == 422:
             return ExpenseRequestError.INVALID_INPUT
     return ExpenseRequestError.UNAVAILABLE
@@ -210,16 +217,86 @@ class BackendClient:
             kind = ExpenseRequestError.UNAVAILABLE
         raise ExpenseRequestFailed(kind)
 
+    async def get_expense(
+        self, telegram_user_id: int, expense_id: int
+    ) -> tuple[ExpenseDetail, str]:
+        return await self._expense_snapshot(telegram_user_id, expense_id)
+
+    async def edit_expense(
+        self, telegram_user_id: int, expense_id: int, etag: str, correction: str
+    ) -> tuple[ExpenseDetail, str]:
+        return await self._expense_snapshot(
+            telegram_user_id, expense_id, edit=(etag, correction)
+        )
+
+    async def _expense_snapshot(
+        self,
+        telegram_user_id: int,
+        expense_id: int,
+        *,
+        edit: tuple[str, str] | None = None,
+    ) -> tuple[ExpenseDetail, str]:
+        headers = self._headers(telegram_user_id) | {
+            "X-Expense-Display-Timezone": "Europe/Kyiv"
+        }
+        path = f"/internal/expenses/{expense_id}"
+        try:
+            if edit is None:
+                response = await self._client.get(path, headers=headers)
+            else:
+                tag, correction = edit
+                async with asyncio.timeout(self._ai_timeout_seconds):
+                    response = await self._client.post(
+                        f"{path}/edit-from-text",
+                        headers=headers | {"If-Match": tag},
+                        json={"text": correction},
+                        timeout=self._ai_timeout_seconds,
+                    )
+            if response.status_code == 200:
+                result = ExpenseDetail.model_validate_json(response.content)
+                tag = response.headers.get("ETag", "")
+                if result.id == expense_id and re.fullmatch(r'"[0-9a-f]{64}"', tag):
+                    return result, tag
+                kind = ExpenseRequestError.UNAVAILABLE
+            else:
+                kind = expense_response_error(response, recognition=False)
+        except (TimeoutError, httpx.TimeoutException):
+            kind = ExpenseRequestError.TIMEOUT
+        except (httpx.HTTPError, ValueError):
+            kind = ExpenseRequestError.UNAVAILABLE
+        raise ExpenseRequestFailed(kind)
+
+    async def discard_expense(
+        self, telegram_user_id: int, expense_id: int, etag: str
+    ) -> None:
+        try:
+            response = await self._client.delete(
+                f"/internal/expenses/{expense_id}",
+                params={"confirm": "true", "pending_only": "true"},
+                headers=self._headers(telegram_user_id) | {"If-Match": etag},
+            )
+            if response.status_code == 204:
+                return
+            kind = expense_response_error(response, recognition=False)
+        except httpx.TimeoutException:
+            kind = ExpenseRequestError.TIMEOUT
+        except httpx.HTTPError:
+            kind = ExpenseRequestError.UNAVAILABLE
+        raise ExpenseRequestFailed(kind)
+
     async def transition_expense(
         self,
         telegram_user_id: int,
         expense_id: int,
         action: ExpenseAction,
+        *,
+        if_match: str | None = None,
     ) -> ExpenseTransitionResponse:
         try:
             response = await self._client.post(
                 f"/internal/expenses/{expense_id}/{action}",
-                headers=self._headers(telegram_user_id),
+                headers=self._headers(telegram_user_id)
+                | ({"If-Match": if_match} if if_match is not None else {}),
             )
             if response.status_code == 200:
                 result = ExpenseTransitionResponse.model_validate_json(response.content)

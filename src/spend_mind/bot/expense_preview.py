@@ -1,3 +1,4 @@
+from base64 import urlsafe_b64encode
 from decimal import Decimal
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
@@ -53,17 +54,22 @@ def expense_preview(expense: ExpenseResponse) -> list[str]:
     return split_message("\n".join(lines))
 
 
-def expense_keyboard(expense_id: int) -> InlineKeyboardMarkup:
+def expense_keyboard(expense_id: int, etag: str) -> InlineKeyboardMarkup:
+    version = urlsafe_b64encode(bytes.fromhex(etag.strip('"'))).decode().rstrip("=")
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="Підтвердити",
-                    callback_data=f"{EXPENSE_CALLBACK_PREFIX}confirm:{expense_id}",
+                    callback_data=f"{EXPENSE_CALLBACK_PREFIX}c:{expense_id}:{version}",
                 ),
                 InlineKeyboardButton(
                     text="Відхилити",
-                    callback_data=f"{EXPENSE_CALLBACK_PREFIX}reject:{expense_id}",
+                    callback_data=f"{EXPENSE_CALLBACK_PREFIX}r:{expense_id}:{version}",
+                ),
+                InlineKeyboardButton(
+                    text="Редагувати",
+                    callback_data=f"{EXPENSE_CALLBACK_PREFIX}e:{expense_id}:{version}",
                 ),
             ]
         ]

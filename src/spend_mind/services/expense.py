@@ -1,5 +1,5 @@
 from base64 import b64decode, urlsafe_b64encode
-from datetime import date
+from datetime import UTC, date, timezone
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from enum import StrEnum
 from hashlib import sha256
@@ -209,6 +209,17 @@ async def get_expense_detail(
         return expense_detail(record)
 
 
+async def display_expense_in_kyiv(
+    session: AsyncSession, detail: ExpenseDetail
+) -> ExpenseDetail:
+    async with session.begin():
+        local = await expense.get_kyiv_wall_time(session, detail.expense_date)
+    offset = local - detail.expense_date.astimezone(UTC).replace(tzinfo=None)
+    return detail.model_copy(
+        update={"expense_date": local.replace(tzinfo=timezone(offset))}
+    )
+
+
 async def lock_expense_and_categories(
     session: AsyncSession,
     expense_id: int,
@@ -244,6 +255,8 @@ async def update_expense(
     expense_id: int,
     payload: ExpensePatch,
     if_match: str,
+    *,
+    existing_item_ids: list[int] | None = None,
 ) -> ExpenseDetail:
     async with session.begin():
         owner_id = await get_expense_owner_id(session, telegram_user_id)
@@ -274,7 +287,25 @@ async def update_expense(
             record.total_amount,
             payload.receipt_discount,
         )
-        if items is not None:
+        if items is not None and existing_item_ids is not None:
+            existing = {item.id: item for item in record.items}
+            if (
+                len(existing_item_ids) != len(items)
+                or len(existing_item_ids) != len(existing)
+                or set(existing_item_ids) != existing.keys()
+            ):
+                raise ExpenseTransitionFailed(ExpenseTransitionError.EXPENSE_CHANGED)
+            for item_id, replacement, amount in zip(
+                existing_item_ids, items, amounts, strict=True
+            ):
+                item = existing[item_id]
+                if item.name != replacement.name:
+                    item.catalogue_name = None
+                item.name = replacement.name
+                item.quantity = replacement.quantity
+                item.unit = replacement.unit
+                item.amount = amount
+        elif items is not None:
             record.items = build_expense_items(items, amounts)
         await session.flush()
         stored, _ = await get_owned_expense(session, expense_id, owner_id)
@@ -282,11 +313,18 @@ async def update_expense(
 
 
 async def delete_expense(
-    session: AsyncSession, telegram_user_id: int, expense_id: int, if_match: str
+    session: AsyncSession,
+    telegram_user_id: int,
+    expense_id: int,
+    if_match: str,
+    *,
+    pending_only: bool = False,
 ) -> None:
     async with session.begin():
         owner_id = await get_expense_owner_id(session, telegram_user_id)
         record, _ = await lock_expense_and_categories(session, expense_id, owner_id)
+        if pending_only and record.status != ExpenseStatus.PENDING:
+            raise ExpenseTransitionFailed(ExpenseTransitionError.STATUS_CONFLICT)
         require_matching_etag(record, if_match)
         await expense.delete_owned_expense(session, expense_id, owner_id)
 
@@ -350,6 +388,8 @@ async def transition_expense_with_change(
     telegram_user_id: int,
     expense_id: int,
     target: ExpenseStatus,
+    *,
+    if_match: str | None = None,
 ) -> tuple[Expense, bool]:
     if target is not ExpenseStatus.CONFIRMED and target is not ExpenseStatus.REJECTED:
         raise ValueError("Target status must be CONFIRMED or REJECTED")
@@ -359,6 +399,8 @@ async def transition_expense_with_change(
         record, kyiv_date = await get_owned_expense(session, expense_id, user_id)
         if is_already_in_target_state(record, target):
             return record, False
+        if if_match is not None:
+            require_matching_etag(record, if_match)
         snapshot = (record.currency, record.total_amount, record.expense_date)
         draft_etag = expense_etag(expense_detail(record))
 
@@ -383,6 +425,8 @@ async def transition_expense_with_change(
             current, _ = await lock_expense_and_categories(session, expense_id, user_id)
             if is_already_in_target_state(current, target):
                 return current, False
+            if if_match is not None:
+                require_matching_etag(current, if_match)
             if expense_etag(expense_detail(current)) != draft_etag:
                 raise ExpenseTransitionFailed(ExpenseTransitionError.EXPENSE_CHANGED)
         updated = await expense.transition_pending_expense(

@@ -52,6 +52,7 @@ from spend_mind.services import (
     expense_analytics,
     expense_analytics_chat,
     expense_catalogue,
+    expense_edit,
     expense_recognition,
     text_message,
 )
@@ -114,10 +115,11 @@ async def confirm_expense(
     session: Session,
     request: Request,
     background_tasks: BackgroundTasks,
+    if_match: Annotated[str | None, Header()] = None,
 ) -> ExpenseTransitionResponse:
     try:
         record, changed = await expense.transition_expense_with_change(
-            session, actor, expense_id, ExpenseStatus.CONFIRMED
+            session, actor, expense_id, ExpenseStatus.CONFIRMED, if_match=if_match
         )
     except expense.ExpenseTransitionFailed as exc:
         raise HTTPException(
@@ -358,6 +360,41 @@ async def recognize_image(
     return result
 
 
+@recognition_router.post("/{expense_id}/edit-from-text", dependencies=CRUD_ERRORS)
+async def edit_expense_from_text(
+    expense_id: ExpenseId,
+    payload: ExpenseRecognitionRequest,
+    actor: Actor,
+    session: Session,
+    request: Request,
+    response: Response,
+    if_match: Annotated[str | None, Header()] = None,
+    x_expense_display_timezone: Annotated[
+        Literal["Europe/Kyiv"] | None, Header()
+    ] = None,
+) -> ExpenseDetail:
+    tag = require_if_match(if_match)
+    client = request.app.state.openai_responses
+    if client is None:
+        raise HTTPException(status_code=503, detail="openai_not_configured")
+    try:
+        detail = await expense_edit.edit_from_text(
+            session, actor, expense_id, tag, payload.text, client
+        )
+    except expense_edit.ExpenseEditClarification:
+        raise HTTPException(
+            status_code=422, detail="expense_edit_clarification_required"
+        ) from None
+    except OpenAIRequestFailed as exc:
+        raise HTTPException(
+            status_code=recognition_error_status(exc), detail=exc.kind.value
+        ) from None
+    response.headers["ETag"] = expense.expense_etag(detail)
+    if x_expense_display_timezone is not None:
+        return await expense.display_expense_in_kyiv(session, detail)
+    return detail
+
+
 router.include_router(recognition_router)
 router.include_router(analytics_chat_router)
 
@@ -377,10 +414,19 @@ async def list_expenses(
 
 @router.get("/{expense_id}", dependencies=CRUD_ERRORS)
 async def get_expense(
-    expense_id: ExpenseId, actor: Actor, session: Session, response: Response
+    expense_id: ExpenseId,
+    actor: Actor,
+    session: Session,
+    response: Response,
+    x_expense_display_timezone: Annotated[
+        Literal["Europe/Kyiv"] | None, Header()
+    ] = None,
 ) -> ExpenseDetail:
     detail = await expense.get_expense_detail(session, actor, expense_id)
     response.headers["ETag"] = expense.expense_etag(detail)
+    response.headers["Vary"] = "X-Expense-Display-Timezone"
+    if x_expense_display_timezone is not None:
+        return await expense.display_expense_in_kyiv(session, detail)
     return detail
 
 
@@ -409,9 +455,16 @@ async def delete_expense(
     session: Session,
     confirm: Literal["true"] | None = None,
     if_match: Annotated[str | None, Header()] = None,
+    pending_only: bool = False,
 ) -> None:
     if confirm is None:
         raise HTTPException(
             status_code=422, detail="expense_delete_confirmation_required"
         )
-    await expense.delete_expense(session, actor, expense_id, require_if_match(if_match))
+    await expense.delete_expense(
+        session,
+        actor,
+        expense_id,
+        require_if_match(if_match),
+        pending_only=pending_only,
+    )
