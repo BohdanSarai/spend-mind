@@ -363,6 +363,94 @@ def image_extraction(**overrides: object) -> ExtractedImageExpense:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "second_outcome"),
+    [
+        (None, None),
+        ("quantity", "corrected"),
+        ("total", "corrected"),
+        ("quantity", "invalid"),
+        ("quantity", "timeout"),
+    ],
+)
+async def test_image_financial_validation_correction(
+    api: tuple[httpx.AsyncClient, str],
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | None,
+    second_outcome: str | None,
+) -> None:
+    client, token = api
+    owner, user_id, _ = await add_user(sessions, token)
+    valid = image_extraction()
+    invalid = valid
+    reason = None
+    if failure == "quantity":
+        invalid = image_extraction(
+            items=[
+                item.model_copy(update={"quantity": "0,867 кг"}) for item in valid.items
+            ]
+        )
+        reason = "invalid_financial_data"
+    elif failure == "total":
+        invalid = image_extraction(total_amount="15.01")
+        reason = "expense_total_mismatch"
+
+    store = AsyncMock(wraps=expense_service.create_expense)
+    monkeypatch.setattr(expense_service, "create_expense", store)
+    inputs = []
+    if second_outcome == "timeout":
+        monkeypatch.setattr(
+            expense_recognition, "IMAGE_RECOGNITION_TIMEOUT_SECONDS", 0.5
+        )
+
+    async def extract(
+        input_data: list, *, instructions: str, schema: type
+    ) -> ExtractedImageExpense:
+        store.assert_not_awaited()
+        assert schema is ExtractedImageExpense
+        inputs.append(input_data)
+        if len(inputs) == 1:
+            assert "reason=" not in instructions
+            return invalid
+        assert len(inputs) == 2
+        assert inputs[0] == input_data
+        assert f"reason={reason}" in instructions
+        assert "0,867 кг" not in instructions and "15.01" not in instructions
+        if failure == "quantity":
+            assert "items[].quantity:value_error" in instructions
+        else:
+            assert "stage=reconciliation" in instructions
+        if second_outcome == "timeout":
+            await asyncio.Event().wait()
+        return invalid if second_outcome == "invalid" else valid
+
+    adapter = Mock(create_structured_response=AsyncMock(side_effect=extract))
+    monkeypatch.setattr(app.state, "openai_responses", adapter, raising=False)
+    response = await client.post(
+        IMAGE_RECOGNITION,
+        headers=owner,
+        files={"image": ("receipt.png", image_bytes())},
+    )
+    assert len(inputs) == (1 if failure is None else 2)
+    success = second_outcome not in {"invalid", "timeout"}
+    assert response.status_code == (201 if success else 200)
+    if success:
+        store.assert_awaited_once()
+        assert response.json()["outcome"] == "created"
+        assert Decimal(response.json()["expense"]["total_amount"]) == 15
+    else:
+        store.assert_not_awaited()
+        assert response.json()["outcome"] == "clarification_required"
+        assert response.json()["reason"] == reason
+    async with sessions() as session:
+        count = await session.scalar(
+            select(func.count(Expense.id)).where(Expense.user_id == user_id)
+        )
+    assert count == int(success)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("image", [False, True])
 async def test_confirmation_catalogues_safe_recognized_labels_after_commit(
     api: tuple[httpx.AsyncClient, str],

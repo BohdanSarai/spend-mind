@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from base64 import b64encode
@@ -5,10 +6,14 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import PrivateAttr, TypeAdapter, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from spend_mind.integrations.openai import OpenAIResponses
+from spend_mind.integrations.openai import (
+    OpenAIErrorKind,
+    OpenAIRequestFailed,
+    OpenAIResponses,
+)
 from spend_mind.models.expense import ExpenseSource
 from spend_mind.repositories import expense as expense_repository
 from spend_mind.schemas.expense import (
@@ -80,6 +85,10 @@ separators and no currency symbols. Amounts and discounts allow at most two
 fractional digits, and quantities at most three. Never round, truncate, or drop
 digits to fit these limits. If any visible value exceeds the allowed precision,
 request clarification with invalid_financial_data.
+Use separate fields for quantity and unit. If a row says 0,125 кг, return
+quantity "0.125" and unit "кг". Never put a unit or decimal comma in quantity.
+If the printed line total is 24,90, return amount "24.90", not the unit price.
+For total_amount, use the final amount due, not a subtotal, tender or change.
 Use an unambiguous ISO currency code; never substitute a supported code for a
 different one. Use calendar_date (YYYY-MM-DD) for a visible absolute date, or
 relative_days for an explicitly relative date, and local_time (HH:MM[:SS]) for a
@@ -105,6 +114,11 @@ Leave clarification_reason null when no clarification is required.
 """
 
 logger = logging.getLogger(__name__)
+IMAGE_RECOGNITION_TIMEOUT_SECONDS = 55
+RETRYABLE_IMAGE_REASONS = {
+    ClarificationReason.INVALID_FINANCIAL_DATA,
+    ClarificationReason.TOTAL_MISMATCH,
+}
 DISCOUNT_INPUT = TypeAdapter(TotalInput)
 ITEMS_INPUT = TypeAdapter(list[RecognizedExpenseItemCreate])
 RECEIPT_DISCOUNT_LABELS = {
@@ -164,6 +178,11 @@ QUESTIONS = {
 }
 
 
+class ImageClarification(ExpenseClarification):
+    _stage: str = PrivateAttr()
+    _validation_errors: tuple[str, ...] = PrivateAttr()
+
+
 def clarification(
     candidate: ExtractedExpense,
     reason: ClarificationReason,
@@ -171,6 +190,7 @@ def clarification(
     stage: str,
     validation_error: ValidationError | None = None,
 ) -> ExpenseClarification:
+    question = QUESTIONS[reason][candidate.language == "en"]
     if isinstance(candidate, ExtractedImageExpense):
         errors = []
         if validation_error is not None:
@@ -199,9 +219,11 @@ def clarification(
             reason.value,
             ",".join(errors) or "-",
         )
-    return ExpenseClarification(
-        reason=reason, question=QUESTIONS[reason][candidate.language == "en"]
-    )
+        response = ImageClarification(reason=reason, question=question)
+        response._stage = stage
+        response._validation_errors = tuple(dict.fromkeys(errors))
+        return response
+    return ExpenseClarification(reason=reason, question=question)
 
 
 def get_local_expense_time(
@@ -433,27 +455,70 @@ async def recognize_image(
 ) -> ExpenseRecognized | ExpenseClarification:
     instant, reference = clock
     image_url = f"data:{media_type};base64,{b64encode(image).decode('ascii')}"
-    candidate = await client.create_structured_response(
-        [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "input_image", "image_url": image_url, "detail": "high"}
-                ],
-            }
-        ],
-        instructions=f"{IMAGE_INSTRUCTIONS}{CATALOGUE_NAME_INSTRUCTIONS}\nKyiv reference time: {reference.isoformat()}",
-        schema=ExtractedImageExpense,
+    instructions = (
+        f"{IMAGE_INSTRUCTIONS}{CATALOGUE_NAME_INSTRUCTIONS}"
+        f"\nKyiv reference time: {reference.isoformat()}"
     )
-    return await save_recognized_expense(
-        session,
-        telegram_user_id,
-        candidate,
-        instant,
-        reference,
-        source=ExpenseSource.IMAGE,
-        display_kyiv=display_kyiv,
-    )
+
+    async def extract(instructions: str) -> ExtractedImageExpense:
+        return await client.create_structured_response(
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_image",
+                            "image_url": image_url,
+                            "detail": "high",
+                        }
+                    ],
+                }
+            ],
+            instructions=instructions,
+            schema=ExtractedImageExpense,
+        )
+
+    async def validate_and_save(
+        candidate: ExtractedImageExpense,
+    ) -> ExpenseRecognized | ExpenseClarification:
+        return await save_recognized_expense(
+            session,
+            telegram_user_id,
+            candidate,
+            instant,
+            reference,
+            source=ExpenseSource.IMAGE,
+            display_kyiv=display_kyiv,
+        )
+
+    fallback = None
+    try:
+        async with asyncio.timeout(IMAGE_RECOGNITION_TIMEOUT_SECONDS):
+            result = await validate_and_save(await extract(instructions))
+            if (
+                not isinstance(result, ImageClarification)
+                or result.reason not in RETRYABLE_IMAGE_REASONS
+            ):
+                return result
+            fallback = result
+            errors = ",".join(result._validation_errors) or "-"
+            corrected = await extract(
+                f"{instructions}\nReread this same image and return corrected structured data. "
+                f"The first extraction failed with reason={result.reason.value}, "
+                f"stage={result._stage}, validation_errors={errors}. "
+                "Verify the printed quantities, line totals, discount scope and final amount. "
+                "Do not alter or invent values to force a match. Ask for clarification if unreadable."
+            )
+            fallback = None
+            return await validate_and_save(corrected)
+    except TimeoutError:
+        if fallback is not None:
+            return fallback
+        raise OpenAIRequestFailed(OpenAIErrorKind.TIMEOUT) from None
+    except OpenAIRequestFailed as exc:
+        if fallback is not None and exc.kind is OpenAIErrorKind.TIMEOUT:
+            return fallback
+        raise
 
 
 async def save_recognized_expense(
@@ -510,6 +575,8 @@ async def save_recognized_expense(
             validation_error=exc,
         )
     try:
+        if source == ExpenseSource.IMAGE:
+            expense.reconcile_item_amounts(payload)
         record = await expense.create_expense(
             session,
             telegram_user_id,
