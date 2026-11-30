@@ -6,6 +6,10 @@ import httpx
 from pydantic import SecretStr
 
 from spend_mind.schemas.expense import ExpenseTransitionResponse
+from spend_mind.schemas.expense_analytics_chat import (
+    ExpenseAnalyticsAnswer,
+    ExpenseAnalyticsQuestion,
+)
 from spend_mind.schemas.expense_extraction import (
     ExpenseClarification,
     ExpenseRecognized,
@@ -107,6 +111,40 @@ class BackendClient:
         self, telegram_user_id: int, text: str
     ) -> ExpenseRecognized | ExpenseClarification:
         return await self._recognize("text", telegram_user_id, message_text=text)
+
+    async def ask_expenses(
+        self, telegram_user_id: int, question: ExpenseAnalyticsQuestion
+    ) -> ExpenseAnalyticsAnswer:
+        try:
+            async with asyncio.timeout(self._ai_timeout_seconds):
+                response = await self._client.post(
+                    "/internal/expenses/ask",
+                    headers=self._headers(telegram_user_id),
+                    json=question.model_dump(),
+                    timeout=self._ai_timeout_seconds,
+                )
+            if response.status_code == 200:
+                result = ExpenseAnalyticsAnswer.model_validate_json(response.content)
+                if result.answer.strip():
+                    return result
+                kind = ExpenseRequestError.UNAVAILABLE
+            elif response.status_code == 504:
+                kind = ExpenseRequestError.TIMEOUT
+            elif response.status_code == 503:
+                payload = response.json()
+                kind = (
+                    ExpenseRequestError.TIMEOUT
+                    if isinstance(payload, dict)
+                    and payload.get("detail") == "openai_timeout"
+                    else ExpenseRequestError.UNAVAILABLE
+                )
+            else:
+                kind = expense_response_error(response, recognition=True)
+        except (TimeoutError, httpx.TimeoutException):
+            kind = ExpenseRequestError.TIMEOUT
+        except (httpx.HTTPError, ValueError):
+            kind = ExpenseRequestError.UNAVAILABLE
+        raise ExpenseRequestFailed(kind)
 
     async def recognize_image(
         self, telegram_user_id: int, image: bytes

@@ -20,6 +20,7 @@ from spend_mind.bot.expense_preview import (
     expense_preview,
 )
 from spend_mind.bot.handlers import expenses
+from spend_mind.schemas.expense_analytics_chat import ExpenseAnalyticsAnswer
 from spend_mind.schemas.expense_extraction import (
     ExpenseClarification,
     ExpenseRecognized,
@@ -198,7 +199,7 @@ async def test_commands_and_group_messages_cannot_trigger_recognition(
     router = dispatcher()
     async with Bot(token=TOKEN) as bot:
         for incoming in (
-            update(123, text="/ask витрати"),
+            update(123, "group", text="/ask витрати"),
             update(123, text="/start"),
             update(123, text="  /other"),
             update(123, "group", text="Кава 10 грн"),
@@ -206,7 +207,159 @@ async def test_commands_and_group_messages_cannot_trigger_recognition(
             await router.feed_update(bot, incoming, backend=backend, active_users=set())
     backend.recognize_text.assert_not_awaited()
     backend.recognize_image.assert_not_awaited()
-    answer.assert_awaited_once_with("Аналітика через /ask з’явиться пізніше.")
+    backend.ask_expenses.assert_not_called()
+    answer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["answered", "clarification_required"])
+async def test_ask_sends_question_and_splits_plain_text_reply(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    reply = "💬" * 2300
+    answer = AsyncMock()
+    monkeypatch.setattr(Message, "answer", answer)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/internal/expenses/ask"
+        assert request.headers["Authorization"] == "Bearer fake"
+        assert request.headers["X-Telegram-User-Id"] == "123"
+        assert request.extensions["timeout"]["read"] == 75
+        assert json.loads(request.content) == {"question": "Витрати <за місяць>?"}
+        return httpx.Response(200, json={"outcome": outcome, "answer": reply})
+
+    async with (
+        Bot(token=TOKEN) as bot,
+        httpx.AsyncClient(
+            base_url="http://test", timeout=5, transport=httpx.MockTransport(handle)
+        ) as client,
+    ):
+        await dispatcher().feed_update(
+            bot,
+            update(123, text="/ask   Витрати <за місяць>?  "),
+            backend=BackendClient(client, SecretStr("fake"), ai_timeout_seconds=75),
+            active_users=set(),
+        )
+    parts = [call.args[0] for call in answer.await_args_list]
+    assert len(parts) == 2
+    assert "".join(parts) == reply
+    assert all(
+        len(part.encode("utf-16-le")) // 2 <= TELEGRAM_TEXT_LIMIT for part in parts
+    )
+    assert all(call.kwargs == {"parse_mode": None} for call in answer.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("question", "hint"),
+    [("   ", "Наприклад, /ask"), ("x" * 2001, "до 2000 символів")],
+)
+async def test_ask_rejects_invalid_question_locally(
+    monkeypatch: pytest.MonkeyPatch, question: str, hint: str
+) -> None:
+    answer = AsyncMock()
+    monkeypatch.setattr(Message, "answer", answer)
+    backend = Mock(ask_expenses=AsyncMock(), recognize_text=AsyncMock())
+    async with Bot(token=TOKEN) as bot:
+        await dispatcher().feed_update(
+            bot,
+            update(123, text=f"/ask {question}"),
+            backend=backend,
+            active_users=set(),
+        )
+    backend.ask_expenses.assert_not_awaited()
+    backend.recognize_text.assert_not_awaited()
+    assert answer.await_count == 1
+    assert hint in answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "detail", "hint"),
+    [
+        (404, "private backend detail", "/start"),
+        (422, "private backend detail", "Перевірте дані"),
+        (503, "private backend detail", "недоступний"),
+        (503, "openai_timeout", "повторити запит"),
+        (504, "expense_analytics_timeout", "повторити запит"),
+        (200, "private backend detail", "недоступний"),
+        (None, "", "повторити запит"),
+    ],
+)
+async def test_ask_handles_backend_errors(
+    monkeypatch: pytest.MonkeyPatch, status: int | None, detail: str, hint: str
+) -> None:
+    answer = AsyncMock()
+    monkeypatch.setattr(Message, "answer", answer)
+    calls = 0
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if status is None:
+            await asyncio.sleep(60)
+            pytest.fail("Expected AI deadline")
+        return httpx.Response(status, json={"detail": detail})
+
+    active_users: set[int] = set()
+    async with (
+        Bot(token=TOKEN) as bot,
+        httpx.AsyncClient(
+            base_url="http://test", transport=httpx.MockTransport(handle)
+        ) as client,
+    ):
+        await dispatcher().feed_update(
+            bot,
+            update(123, text="/ask Витрати?"),
+            backend=BackendClient(client, SecretStr("fake"), ai_timeout_seconds=0.05),
+            active_users=active_users,
+        )
+    assert calls == 1
+    assert not active_users
+    assert answer.await_count == 1
+    assert hint in answer.await_args.args[0]
+    if detail:
+        assert detail not in answer.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_ask_shares_claim_with_expense_recognition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answer = AsyncMock()
+    monkeypatch.setattr(Message, "answer", answer)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def ask(user_id: int, question: object) -> ExpenseAnalyticsAnswer:
+        if user_id == 123:
+            entered.set()
+            await asyncio.wait_for(release.wait(), timeout=2)
+        return ExpenseAnalyticsAnswer(outcome="answered", answer="Готово")
+
+    backend = Mock(ask_expenses=AsyncMock(side_effect=ask), recognize_text=AsyncMock())
+    active_users: set[int] = set()
+    router = dispatcher()
+    async with Bot(token=TOKEN) as bot, asyncio.TaskGroup() as tasks:
+
+        async def feed(user_id: int, text: str) -> None:
+            await router.feed_update(
+                bot,
+                update(user_id, text=text),
+                backend=backend,
+                active_users=active_users,
+            )
+
+        tasks.create_task(feed(123, "/ask Витрати?"))
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        await asyncio.wait_for(feed(123, "Кава 10 грн"), timeout=2)
+        answer.assert_awaited_once_with(expenses.BUSY_REPLY)
+        await asyncio.wait_for(feed(456, "/ask Витрати?"), timeout=2)
+        assert active_users == {123}
+        release.set()
+    assert not active_users
+    assert backend.ask_expenses.await_count == 2
+    backend.recognize_text.assert_not_awaited()
 
 
 @pytest.mark.asyncio

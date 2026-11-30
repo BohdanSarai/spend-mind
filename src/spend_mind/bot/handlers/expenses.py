@@ -7,8 +7,9 @@ from typing import cast
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
+from pydantic import ValidationError
 
 from spend_mind.bot.backend import (
     BackendClient,
@@ -22,6 +23,7 @@ from spend_mind.bot.expense_preview import (
     expense_preview,
     split_message,
 )
+from spend_mind.schemas.expense_analytics_chat import ExpenseAnalyticsQuestion
 from spend_mind.schemas.expense_extraction import (
     ExpenseClarification,
     ExpenseRecognized,
@@ -198,14 +200,48 @@ async def transition_callback(
         )
 
 
-async def reserved_ask(message: Message) -> None:
-    await message.answer("Аналітика через /ask з’явиться пізніше.")
+async def ask_expenses(
+    message: Message,
+    command: CommandObject,
+    backend: BackendClient,
+    active_users: set[int],
+) -> None:
+    sender = message.from_user
+    if sender is None:
+        return
+    question = (command.args or "").strip()
+    if not question:
+        await message.answer(
+            "Напишіть запитання після команди. Наприклад, /ask Скільки я витратив цього місяця?"
+        )
+        return
+    try:
+        payload = ExpenseAnalyticsQuestion(question=question)
+    except ValidationError:
+        await message.answer("Скоротіть запитання до 2000 символів.")
+        return
+    async with claim_user(active_users, sender.id) as claimed:
+        if not claimed:
+            await message.answer(BUSY_REPLY)
+            return
+        try:
+            result = await backend.ask_expenses(sender.id, payload)
+        except ExpenseRequestFailed as exc:
+            reply = (
+                "Аналітика не завершилася вчасно. Спробуйте повторити запит."
+                if exc.kind == ExpenseRequestError.TIMEOUT
+                else ERROR_REPLIES[exc.kind]
+            )
+            await message.answer(reply)
+            return
+        for part in split_message(result.answer):
+            await message.answer(part, parse_mode=None)
 
 
 def create_expense_router() -> Router:
     router = Router(name="expenses")
     router.message.filter(F.chat.type == ChatType.PRIVATE, F.from_user)
-    router.message.register(reserved_ask, Command("ask"))
+    router.message.register(ask_expenses, Command("ask"))
     router.message.register(recognize_photo_message, F.photo)
     router.message.register(recognize_text_message, F.text)
     router.callback_query.register(
