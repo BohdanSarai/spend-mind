@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Awaitable
 from enum import StrEnum
 from json import JSONDecodeError
+from typing import Annotated
 
 from openai import (
     APIConnectionError,
@@ -16,9 +17,25 @@ from openai import (
 from openai.types.responses import Response
 from openai.types.responses.response_input_param import ResponseInputParam
 from openai.types.responses.tool_param import ToolParam
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, ValidationError
 
 from spend_mind.config import Settings
+
+EMBEDDING_DIMENSIONS = 1536
+
+
+class _Embedding(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    index: Annotated[int, Field(ge=0, le=0)]
+    embedding: Annotated[
+        list[FiniteFloat],
+        Field(min_length=EMBEDDING_DIMENSIONS, max_length=EMBEDDING_DIMENSIONS),
+    ]
+
+
+class _EmbeddingResponse(BaseModel):
+    data: Annotated[list[_Embedding], Field(min_length=1, max_length=1)]
 
 
 class OpenAIErrorKind(StrEnum):
@@ -50,10 +67,16 @@ def strict_schema(model: type[BaseModel]) -> dict:
 
 class OpenAIResponses:
     def __init__(
-        self, client: AsyncOpenAI, model: str, total_timeout_seconds: float
+        self,
+        client: AsyncOpenAI,
+        model: str,
+        total_timeout_seconds: float,
+        *,
+        embedding_model: str = "text-embedding-3-small",
     ) -> None:
         self._client = client
         self._model = model
+        self._embedding_model = embedding_model
         self._total_timeout_seconds = total_timeout_seconds
 
     @classmethod
@@ -66,7 +89,12 @@ class OpenAIResponses:
             timeout=settings.openai_timeout_seconds,
             max_retries=settings.openai_max_retries,
         )
-        return cls(client, settings.openai_model, settings.openai_total_timeout_seconds)
+        return cls(
+            client,
+            settings.openai_model,
+            settings.openai_total_timeout_seconds,
+            embedding_model=settings.openai_embedding_model,
+        )
 
     async def _request[T](self, request: Awaitable[T]) -> T:
         http_status = None
@@ -101,6 +129,32 @@ class OpenAIResponses:
         if response.status == "failed":
             raise OpenAIRequestFailed(OpenAIErrorKind.API)
         return response
+
+    async def create_embedding(self, input_text: str) -> list[float]:
+        if not input_text.strip():
+            raise ValueError("Embedding input must not be blank")
+
+        # Validate the wire payload before SDK model coercion.
+        response = await self._request(
+            self._client.embeddings.with_raw_response.create(
+                model=self._embedding_model,
+                input=input_text,
+                dimensions=EMBEDDING_DIMENSIONS,
+                encoding_format="float",
+            )
+        )
+        try:
+            vector = (
+                _EmbeddingResponse.model_validate_json(response.http_response.content)
+                .data[0]
+                .embedding
+            )
+        except ValidationError:
+            pass
+        else:
+            if any(vector):
+                return vector
+        raise OpenAIRequestFailed(OpenAIErrorKind.INVALID_OUTPUT)
 
     async def create_structured_response[T: BaseModel](
         self,

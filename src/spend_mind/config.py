@@ -20,6 +20,9 @@ class Settings(BaseSettings):
     openai_model: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1)
     ] = "gpt-5.4-mini"
+    openai_embedding_model: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1)
+    ] = "text-embedding-3-small"
     openai_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     openai_total_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     openai_max_retries: int = Field(default=2, ge=0)

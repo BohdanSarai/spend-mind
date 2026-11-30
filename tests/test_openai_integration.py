@@ -29,6 +29,7 @@ def settings_factory(monkeypatch: pytest.MonkeyPatch) -> Callable[[], Settings]:
     for name in (
         "OPENAI_API_KEY",
         "OPENAI_MODEL",
+        "OPENAI_EMBEDDING_MODEL",
         "OPENAI_TIMEOUT_SECONDS",
         "OPENAI_TOTAL_TIMEOUT_SECONDS",
         "OPENAI_MAX_RETRIES",
@@ -50,6 +51,7 @@ def test_openai_settings_defaults_and_environment_overrides(
 ) -> None:
     defaults = settings_factory()
     assert defaults.openai_model == "gpt-5.4-mini"
+    assert defaults.openai_embedding_model == "text-embedding-3-small"
     assert defaults.openai_api_key is None
     assert defaults.openai_timeout_seconds == 10
     assert defaults.openai_total_timeout_seconds == 30
@@ -57,6 +59,7 @@ def test_openai_settings_defaults_and_environment_overrides(
 
     monkeypatch.setenv("OPENAI_API_KEY", TEST_KEY)
     monkeypatch.setenv("OPENAI_MODEL", "custom-model")
+    monkeypatch.setenv("OPENAI_EMBEDDING_MODEL", "custom-embedding-model")
     monkeypatch.setenv("OPENAI_TIMEOUT_SECONDS", "2.5")
     monkeypatch.setenv("OPENAI_TOTAL_TIMEOUT_SECONDS", "6")
     monkeypatch.setenv("OPENAI_MAX_RETRIES", "1")
@@ -64,6 +67,7 @@ def test_openai_settings_defaults_and_environment_overrides(
     assert isinstance(settings.openai_api_key, SecretStr)
     assert TEST_KEY not in repr(settings)
     assert settings.openai_model == "custom-model"
+    assert settings.openai_embedding_model == "custom-embedding-model"
     assert settings.openai_timeout_seconds == 2.5
     assert settings.openai_total_timeout_seconds == 6
     assert settings.openai_max_retries == 1
@@ -148,6 +152,147 @@ async def adapter_factory() -> AsyncIterator[Callable[..., openai.OpenAIResponse
     yield factory
     for adapter in adapters:
         await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedding_model", [None, "custom-embedding-model"])
+async def test_embedding_request_uses_configured_model_and_sdk_retries(
+    settings_factory: Callable[[], Settings],
+    monkeypatch: pytest.MonkeyPatch,
+    embedding_model: str | None,
+) -> None:
+    calls = 0
+    vector = [0.5] + [0] * 1535
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        assert request.method == "POST"
+        assert request.url.path == "/v1/embeddings"
+        assert json.loads(request.content) == {
+            "model": embedding_model or "text-embedding-3-small",
+            "input": TEST_INPUT,
+            "dimensions": 1536,
+            "encoding_format": "float",
+        }
+        assert request.extensions["timeout"]["read"] == 3
+        if calls == 1:
+            return httpx2.Response(
+                500, json={"error": {}}, headers={"retry-after-ms": "1"}
+            )
+        return httpx2.Response(200, json={"data": [{"index": 0, "embedding": vector}]})
+
+    monkeypatch.setenv("OPENAI_API_KEY", TEST_KEY)
+    monkeypatch.setenv("OPENAI_TIMEOUT_SECONDS", "3")
+    monkeypatch.setenv("OPENAI_MAX_RETRIES", "1")
+    if embedding_model:
+        monkeypatch.setenv("OPENAI_EMBEDDING_MODEL", embedding_model)
+    monkeypatch.setattr(
+        openai,
+        "AsyncOpenAI",
+        partial(
+            AsyncOpenAI,
+            base_url="https://example.invalid/v1",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)),
+        ),
+    )
+    adapter = openai.OpenAIResponses.from_settings(settings_factory())
+    assert adapter is not None
+    try:
+        result = await adapter.create_embedding(TEST_INPUT)
+    finally:
+        await adapter.close()
+    assert calls == 2
+    assert result == vector
+    assert all(type(component) is float for component in result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["", " \t\n"])
+async def test_embedding_rejects_blank_input_without_a_request(
+    adapter_factory: Callable[..., openai.OpenAIResponses], text: str
+) -> None:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        pytest.fail("Blank input must not reach the transport")
+
+    with pytest.raises(ValueError, match="Embedding input must not be blank"):
+        await adapter_factory(handle).create_embedding(text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("components", "count"),
+    [
+        (1.0, 1535),
+        (1.0, 1537),
+        (0.0, 1536),
+        ("1", 1536),
+        (True, 1536),
+        (None, 1536),
+        (float("nan"), 1536),
+        (float("inf"), 1536),
+        (float("-inf"), 1536),
+    ],
+)
+async def test_embedding_rejects_invalid_components_or_length(
+    adapter_factory: Callable[..., openai.OpenAIResponses],
+    components: object,
+    count: int,
+) -> None:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        payload = {"data": [{"index": 0, "embedding": [components] * count}]}
+        return httpx2.Response(200, content=json.dumps(payload))
+
+    with pytest.raises(openai.OpenAIRequestFailed) as caught:
+        await adapter_factory(handle).create_embedding(TEST_INPUT)
+    assert caught.value.kind is openai.OpenAIErrorKind.INVALID_OUTPUT
+    assert str(caught.value) == "openai_invalid_output"
+    assert caught.value.__context__ is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indices", [[], [1], [0, 0], [False]])
+async def test_embedding_requires_one_result_at_index_zero(
+    adapter_factory: Callable[..., openai.OpenAIResponses], indices: list
+) -> None:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            json={
+                "data": [{"index": index, "embedding": [1] * 1536} for index in indices]
+            },
+        )
+
+    with pytest.raises(openai.OpenAIRequestFailed) as caught:
+        await adapter_factory(handle).create_embedding(TEST_INPUT)
+    assert caught.value.kind is openai.OpenAIErrorKind.INVALID_OUTPUT
+
+
+@pytest.mark.asyncio
+async def test_embedding_uses_total_timeout(
+    adapter_factory: Callable[..., openai.OpenAIResponses],
+) -> None:
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        await asyncio.Event().wait()
+        pytest.fail("Expected the embedding request to time out")
+
+    with pytest.raises(openai.OpenAIRequestFailed) as caught:
+        await adapter_factory(handle, total_timeout=0.05).create_embedding(TEST_INPUT)
+    assert caught.value.kind is openai.OpenAIErrorKind.TIMEOUT
+
+
+@pytest.mark.asyncio
+async def test_embedding_sanitizes_api_error(
+    adapter_factory: Callable[..., openai.OpenAIResponses],
+) -> None:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(401, json={"error": {"message": TEST_INPUT}})
+
+    with pytest.raises(openai.OpenAIRequestFailed) as caught:
+        await adapter_factory(handle).create_embedding(TEST_INPUT)
+    assert caught.value.kind is openai.OpenAIErrorKind.AUTHENTICATION
+    assert str(caught.value) == "openai_authentication_error"
+    assert caught.value.__context__ is None
 
 
 @pytest.mark.asyncio
